@@ -300,3 +300,23 @@ test('plug and light writes go to their own node with pyhiveapi\'s payloads', as
     ['/1.0/nodes/colourtuneablelight/l3', { colourMode: 'COLOUR', hue: '180', saturation: '100', value: '100' }],
   ]);
 });
+
+test('a blank name falls back to the kind of device, and a missing temperature stays missing', async () => {
+  const props = { online: true };
+  mockFetch(() => nodes(
+    [
+      { id: 'z1', type: 'heating', props: { ...props, temperature: null }, state: { name: '  ', mode: 'SCHEDULE' } },
+      { id: 'h1', type: 'hotwater', props, state: { name: '', mode: 'SCHEDULE' } },
+      { id: 'p1', type: 'activeplug', props, state: { name: '' } },
+      { id: 'l1', type: 'warmwhitelight', props, state: { name: '' } },
+      { id: 's1', type: 'motionsensor', props, state: { name: '' } },
+    ],
+  ));
+  const { zones, hotWater, plugs, lights, sensors } = await api().getState();
+
+  assert.equal(zones[0].name, 'Heating');
+  assert.equal(zones[0].currentTemperature, undefined);
+  assert.equal(zones[0].targetTemperature, undefined);
+  assert.match(hotWater[0].name, /^Hot Water/);
+  assert.deepEqual([plugs[0].name, lights[0].name, sensors[0].name], ['Plug', 'Light', 'Motion Sensor']);
+});

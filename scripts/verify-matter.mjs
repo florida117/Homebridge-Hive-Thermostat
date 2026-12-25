@@ -69,6 +69,9 @@ const hotWater = (overrides = {}) => ({
 const valve = (overrides = {}) => zone({
   id: 'room1', type: 'trvcontrol', name: 'Bedroom', battery: 80, ...overrides,
 });
+// A second hot water with a name longer than Matter takes.
+const LONG_NAME = 'Upstairs Bathroom and Landing Hot Water';
+const HOT_WATER_LONG = hap.uuid.generate('hive-matter-hotwater-hw2');
 // Plugs, lights and sensors, shaped as HiveApi normalises them.
 const plug = (overrides = {}) => ({
   id: 'plug1', type: 'activeplug', name: 'Lamp Plug', online: true, on: false, ...overrides,
@@ -91,21 +94,22 @@ const sensors = {
 };
 const state = {
   zones: [zone(), valve()],
-  hotWater: [hotWater()],
-  plugs: [plug()],
+  hotWater: [hotWater(), hotWater({ id: 'hw2', name: LONG_NAME })],
+  plugs: [plug(), plug({ id: 'plug2', name: 'Offline Plug', online: false })],
   lights: Object.values(lights),
   sensors: Object.values(sensors),
 };
 const HEATING = hap.uuid.generate('hive-matter-heating-zone1');
 const VALVE = hap.uuid.generate('hive-matter-heating-room1');
 const PLUG = hap.uuid.generate('hive-matter-plug-plug1');
+const OFFLINE_PLUG = hap.uuid.generate('hive-matter-plug-plug2');
 const LIGHT = Object.fromEntries(
   Object.entries(lights).map(([k, l]) => [k, hap.uuid.generate(`hive-matter-light-${l.id}`)]),
 );
 const SENSOR = Object.fromEntries(
   Object.entries(sensors).map(([k, x]) => [k, hap.uuid.generate(`hive-matter-sensor-${x.id}`)]),
 );
-const ALL = [HEATING, VALVE, PLUG, ...Object.values(LIGHT), ...Object.values(SENSOR)];
+const ALL = [HEATING, VALVE, HOT_WATER_LONG, PLUG, OFFLINE_PLUG, ...Object.values(LIGHT), ...Object.values(SENSOR)];
 const HOT_WATER = hap.uuid.generate('hive-matter-hotwater-hw1');
 
 const homebridgeErrors = [];
@@ -154,12 +158,20 @@ async function boot() {
   MatterLogger.level = LogLevel.FATAL;
 
   const sent = [];
+  const refuse = { next: false };
+  const hive = (what) => {
+    if (refuse.next) {
+      refuse.next = false;
+      throw new Error('Hive refused');
+    }
+    sent.push(what);
+  };
   const commands = {
     // Commands for anything but a boiler zone are tagged with the node they write.
-    setHeatingMode: async (z, mode) => sent.push(`${node(z)}mode ${mode}`),
-    setHeatingTarget: async (z, temp) => sent.push(`${node(z)}target ${temp}`),
+    setHeatingMode: async (z, mode) => hive(`${node(z)}mode ${mode}`),
+    setHeatingTarget: async (z, temp) => hive(`${node(z)}target ${temp}`),
     setHotWaterBoost: async () => sent.push('boost'),
-    cancelHotWaterBoost: async (_id, mode) => sent.push(`cancel to ${mode}`),
+    cancelHotWaterBoost: async (hw) => sent.push(`cancel to ${hw.mode}`),
     setPlug: async (id, on) => sent.push(`${id} ${on ? 'on' : 'off'}`),
     setLight: async (light, change) => sent.push(`${light.id} ${JSON.stringify(change)}`),
     pollSoon: () => {},
@@ -184,8 +196,12 @@ async function boot() {
   for (const z of state.zones) {
     await platform.updateHeating(z);
   }
-  await platform.updateHotWater(state.hotWater[0]);
-  await platform.updatePlug(state.plugs[0]);
+  for (const hw of state.hotWater) {
+    await platform.updateHotWater(hw);
+  }
+  for (const p of state.plugs) {
+    await platform.updatePlug(p);
+  }
   for (const l of state.lights) {
     await platform.updateLight(l);
   }
@@ -210,7 +226,7 @@ async function boot() {
       await thermostat.set({ thermostat: { occupancy: { occupied: true } } });
     }
   }
-  return { server, platform, sent, restored, endpoint };
+  return { server, platform, sent, refuse, restored, endpoint };
 }
 
 const node = (z) => (z.type === 'heating' ? '' : `${z.type} `);
@@ -275,6 +291,32 @@ try {
     `sent ${JSON.stringify(sent)}, heating ${t.occupiedHeatingSetpoint}, cooling ${t.occupiedCoolingSetpoint}`,
   );
 
+  // Each change is refused by Hive, then a poll says nothing changed there.
+  await poll({ targetTemperature: 18 });
+  for (const change of [{ systemMode: 4 }, { occupiedHeatingSetpoint: 2300 }]) {
+    first.refuse.next = true;
+    await thermostat.set({ thermostat: change }).catch(() => {});
+    await drain(first);
+    await poll({ targetTemperature: 18 });
+  }
+  check('a change Hive refused is put right by the next poll',
+    t.systemMode === 1 && t.occupiedHeatingSetpoint === 1800,
+    `mode ${t.systemMode}, heating ${t.occupiedHeatingSetpoint}`);
+
+  await poll({ targetTemperature: 18, currentTemperature: undefined });
+  check('a missing temperature is null, not 0°C', t.localTemperature === null, String(t.localTemperature));
+
+  check('a long name is cut to fit', !!first.endpoint(HOT_WATER_LONG),
+    first.endpoint(HOT_WATER_LONG)?.state.bridgedDeviceBasicInformation.nodeLabel);
+  check('a plug offline at startup is unreachable',
+    first.endpoint(OFFLINE_PLUG)?.state.bridgedDeviceBasicInformation.reachable === false);
+  await first.endpoint(HOT_WATER)?.act((agent) => agent.onOff.on());
+  await drain(first);
+  await first.platform.updateHotWater(hotWater());
+  await drain(first);
+  check('hot water Hive never boosted goes back to off',
+    first.endpoint(HOT_WATER)?.state.onOff.onOff === false);
+
   await first.platform.updateHeating(valve());
   await drain(first);
   await valveEndpoint?.set({ thermostat: { occupiedHeatingSetpoint: 2150 } });
@@ -315,6 +357,21 @@ try {
   sent = await drain(first);
   check('dimmable light on and level reach Hive',
     sent.join() === 'light1 {"on":true},light1 {"brightness":50}', JSON.stringify(sent));
+
+  await pushAll({ warm: { on: true, brightness: 50 } });
+  const level = () => first.endpoint(LIGHT.warm)?.state.levelControl.currentLevel;
+  await act(LIGHT.warm, (agent) => agent.levelControl.stepWithOnOff({ stepMode: 0, stepSize: 50, ...options }));
+  await drain(first);
+  const stepped = level();
+  await pushAll({ warm: { on: true, brightness: 50 } });
+  check('a level changed behind the plugin is put right by the next poll', level() === 127, `${stepped} -> ${level()}`);
+
+  for (let i = 0; i < 3; i++) {
+    await act(LIGHT.warm, (agent) => agent.levelControl.step({ stepMode: 0, stepSize: 25, ...options }));
+  }
+  sent = await drain(first);
+  check('steps in quick succession add up',
+    sent.join() === 'light1 {"brightness":60},light1 {"brightness":70},light1 {"brightness":80}', JSON.stringify(sent));
 
   await pushAll({ warm: { on: true, brightness: 50 } });
   await act(LIGHT.warm, (agent) => agent.levelControl.moveToLevelWithOnOff({ level: 0, ...options }));
@@ -360,6 +417,11 @@ try {
   check('a polled colour reaches the endpoint',
     colourState?.currentHue === 127 && colourState?.currentSaturation === 254 && colourState?.colorMode === 0,
     JSON.stringify({ hue: colourState?.currentHue, sat: colourState?.currentSaturation, mode: colourState?.colorMode }));
+  // Hue 180 at full saturation is x 0.2247, y 0.3287.
+  check('a polled colour replaces the xy values and both modes',
+    Math.abs(colourState?.currentX / 65536 - 0.2247) < 0.002 &&
+      Math.abs(colourState?.currentY / 65536 - 0.3287) < 0.002 && colourState?.enhancedColorMode === 0,
+    JSON.stringify({ x: colourState?.currentX, y: colourState?.currentY, enhanced: colourState?.enhancedColorMode }));
   check('motion reaches the occupancy sensor',
     first.endpoint(SENSOR.motion)?.state.occupancySensing.occupancy.occupied === true);
   check('an open door reaches the contact sensor',

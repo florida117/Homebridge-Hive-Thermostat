@@ -32,6 +32,16 @@ export const DEFAULT_POLL_INTERVAL_MS = 15_000;
 export const MIN_POLL_INTERVAL_MS = 15_000;
 
 /**
+ * Maximum poll interval, as the settings form allows. It also keeps a
+ * hand-edited config within what a timer can hold: Node runs an interval over
+ * about 24.8 days every millisecond instead.
+ */
+export const MAX_POLL_INTERVAL_MS = 300_000;
+
+/** How long to wait before trying again to remove unwanted Matter accessories. */
+export const MATTER_CLEANUP_RETRY_MS = 15_000;
+
+/**
  * Consecutive failed polls before every accessory is reported as unreachable,
  * rather than left showing the last values Hive sent as though they were live.
  */

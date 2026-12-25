@@ -1,5 +1,6 @@
 const { test, beforeEach, after } = require('node:test');
 const assert = require('node:assert/strict');
+const { Buffer } = require('node:buffer');
 
 const matterModule = require('../dist/matterPlatform');
 const { HiveMatterPlatform } = matterModule;
@@ -7,6 +8,8 @@ const h = require('./helpers');
 
 const HEATING = 'hive-matter-heating-zone-1';
 const HOT_WATER = 'hive-matter-hotwater-hw-1';
+const PLUG = 'hive-matter-plug-plug-1';
+const LIGHT = 'hive-matter-light-light-1';
 const SystemMode = { Off: 0, Auto: 1, Heat: 4 };
 
 const { VERIFY_DEADLINE_MS } = matterModule;
@@ -159,8 +162,10 @@ test('SetpointRaiseLower clamps to the Hive range', async () => {
 
   await setpointRaiseLower({ mode: 2, amount: 200 });
   await setpointRaiseLower({ mode: 2, amount: -200 });
+  await setpointRaiseLower({ mode: 2, amount: -200 });
 
-  assert.deepEqual(sent.map((c) => c[2]), [32, 5]);
+  // The second builds on the first, though no poll has confirmed it yet.
+  assert.deepEqual(sent.map((c) => c[2]), [32, 12, 5]);
 });
 
 test('SetpointRaiseLower for heating leaves the send to the setpoint change it causes', async () => {
@@ -284,10 +289,10 @@ test('cached accessories Homebridge did not restore are cleared before registeri
 });
 
 test('a thermostat that does not come online is retried with the other Presets choice, alone', async () => {
-  // A Homebridge that needs Presets while composing the cluster itself: the
-  // derivation picks no Presets, and the retry has to recover.
+  // A Homebridge that hands out a bare thermostat but needs Presets: the
+  // derivation picks none, and the retry has to recover.
   const { fake, log } = await setup({
-    regime: '2.4',
+    regime: '2.3',
     rejects: (accessory) =>
       accessory.UUID === HEATING && !accessory.clusters.thermostat.presetTypes,
   });
@@ -312,7 +317,7 @@ test('a registration Homebridge refuses is retried, without holding up the rest'
   await platform.register({ zones: [h.zone()], hotWater: [h.hotWater()] });
   await h.settle();
   assert.equal(fake.endpoints.has(HEATING), false);
-  assert.equal(platform.needsRegistration, true);
+  assert.equal(platform.needsRegistration({ zones: [h.zone()], hotWater: [h.hotWater()] }), true);
   assert.ok(log.messages('warn').some((m) => m.includes('could not register Matter accessory "Downstairs"')));
   assert.ok(
     !log.messages('warn').some((m) => m.includes('Presets')),
@@ -331,7 +336,7 @@ test('a registration Homebridge refuses is retried, without holding up the rest'
   await h.settle();
 
   assert.equal(fake.state(HEATING).occupiedHeatingSetpoint, 2100);
-  assert.equal(platform.needsRegistration, false);
+  assert.equal(platform.needsRegistration({ zones: [later], hotWater: [h.hotWater()] }), false);
   assert.deepEqual(fake.calls.conflicts, []);
   assert.deepEqual(fake.calls.registered, [HOT_WATER, HEATING]);
 });
@@ -363,6 +368,176 @@ test('a radiator valve room is a Matter thermostat whose commands carry its prod
   assert.deepEqual(commanded.map((z) => z.type), ['trvcontrol', 'trvcontrol']);
 });
 
+test('one thermostat that is rejected leaves the others running', async () => {
+  const bad = h.zone({ id: 'bad', name: 'Attic' });
+  for (const regime of ['2.2', '2.3', '2.4']) {
+    const { fake, log } = await setup({
+      regime,
+      zones: [bad, h.zone()],
+      rejects: (accessory) => accessory.displayName === 'Attic',
+    });
+
+    assert.ok(fake.endpoints.has(HEATING), regime);
+    assert.ok(!fake.calls.unregistered.includes(HEATING), `${regime}: the healthy one is left alone`);
+    assert.ok(log.messages('error').some((m) => m.includes('"Attic"') && !m.includes('Downstairs')));
+    // Where the plugin composes the features there is nothing else to try.
+    assert.equal(fake.calls.registered.filter((uuid) => uuid.endsWith('bad')).length, regime === '2.4' ? 1 : 2);
+  }
+});
+
+test('names are cut to the 32 bytes Matter allows', async () => {
+  const { matterName } = matterModule;
+  assert.equal(matterName('Downstairs'), 'Downstairs');
+  assert.equal(matterName('A'.repeat(33)), 'A'.repeat(32));
+  assert.equal(matterName('Upstairs Bathroom and Landing Hot Water'), 'Upstairs Bathroom and Hot Water');
+  assert.equal(matterName('é'.repeat(20)), 'é'.repeat(16));
+
+  const { fake } = await setup({ zones: [h.zone({ name: 'The Very Long Upstairs Bathroom And Landing' })] });
+  assert.ok(Buffer.byteLength(fake.endpoints.get(HEATING).accessory.displayName) <= 32);
+});
+
+test('a device offline at startup is shown unreachable once its endpoint exists', async () => {
+  const fake = h.createMatter({ delay: 50 });
+  const platform = new HiveMatterPlatform(
+    { isMatterEnabled: () => true, matter: fake.matter },
+    h.createLog(),
+    h.recordCommands().commands,
+    30,
+  );
+  const plug = h.plug({ online: false });
+
+  await platform.updatePlug(plug);
+  await platform.register({ zones: [], hotWater: [], plugs: [plug] });
+  await h.settle();
+
+  assert.equal(fake.state(PLUG, 'bridgedDeviceBasicInformation').reachable, false);
+});
+
+// ---- Commands and what follows them -----------------------------------------
+
+/** Lights and plugs registered and polled once, beside the usual setup. */
+async function setupDevices({ lights = [], plugs = [] }) {
+  const run = await setup();
+  const state = { zones: [h.zone()], hotWater: [h.hotWater()], lights, plugs };
+  const poll = async (overrides = {}) => {
+    for (const light of lights) {
+      await run.platform.updateLight({ ...light, ...overrides });
+    }
+    for (const plug of plugs) {
+      await run.platform.updatePlug({ ...plug, ...overrides });
+    }
+    await h.settle();
+  };
+  await run.platform.register(state);
+  await poll();
+  await poll();
+  return { ...run, poll };
+}
+
+test('a thermostat command Hive refuses is put right by the next poll', async () => {
+  const { fake, platform } = await setup();
+  const refuse = async () => {
+    throw new Error('HTTP 500');
+  };
+  platform.commands.setHeatingMode = refuse;
+  platform.commands.setHeatingTarget = refuse;
+
+  await assert.rejects(fake.controllerWrite(HEATING, { systemMode: SystemMode.Heat }));
+  await assert.rejects(fake.controllerWrite(HEATING, { occupiedHeatingSetpoint: 2300 }));
+  await platform.updateHeating(h.zone());
+  await h.settle();
+
+  assert.equal(fake.state(HEATING).systemMode, SystemMode.Auto);
+  assert.equal(fake.state(HEATING).occupiedHeatingSetpoint, 2000);
+});
+
+test('a setpoint sent right after a mode change acts on the new mode', async () => {
+  const { fake, sent } = await setup({ zones: [h.zone({ mode: 'MANUAL' })] });
+
+  await fake.controllerWrite(HEATING, { systemMode: SystemMode.Auto });
+  await fake.controllerWrite(HEATING, { occupiedHeatingSetpoint: 2100 });
+
+  assert.deepEqual(sent, [
+    ['setHeatingMode', 'zone-1', 'SCHEDULE'],
+    ['setHeatingTarget', 'zone-1', 21, 'SCHEDULE'],
+  ]);
+});
+
+test('light commands in quick succession build on each other', async () => {
+  const { fake, sent } = await setupDevices({ lights: [h.light({ on: false, brightness: 50 })] });
+  const { onOff, levelControl } = fake.endpoints.get(LIGHT).handlers;
+
+  await levelControl.moveToLevel({ level: 127 });
+  assert.deepEqual(sent, [], 'a plain level change leaves an off light off');
+  await onOff.on();
+  await levelControl.moveToLevel({ level: 127 });
+  for (let i = 0; i < 3; i++) {
+    await levelControl.step({ stepMode: 0, stepSize: 25 });
+  }
+
+  assert.deepEqual(sent.map((c) => c[2]), [
+    { on: true }, { brightness: 50 }, { brightness: 60 }, { brightness: 70 }, { brightness: 80 },
+  ]);
+});
+
+test('a refused command does not undo a later one', async () => {
+  const { fake, sent, platform } = await setupDevices({ lights: [h.light({ on: false, brightness: 50 })] });
+  const { onOff, levelControl } = fake.endpoints.get(LIGHT).handlers;
+  const setLight = platform.commands.setLight;
+  let refuse;
+  platform.commands.setLight = () => new Promise((_, reject) => {
+    refuse = reject;
+  });
+  const first = onOff.on();
+  platform.commands.setLight = setLight;
+  await levelControl.moveToLevelWithOnOff({ level: 203 });
+  refuse(new Error('HTTP 500'));
+  await assert.rejects(first);
+  await levelControl.step({ stepMode: 0, stepSize: 25 });
+
+  assert.deepEqual(sent.at(-1)[2], { brightness: 90 });
+});
+
+test('hot water that Hive never boosted goes back to off', async () => {
+  const { fake, platform } = await setup();
+  await fake.command(HOT_WATER, 'onOff', 'on', undefined, { onOff: true });
+  await platform.updateHotWater(h.hotWater());
+  await h.settle();
+
+  assert.equal(fake.state(HOT_WATER, 'onOff').onOff, false);
+});
+
+test('a level matter.js moved without telling the plugin is put right by the next poll', async () => {
+  const { fake, poll } = await setupDevices({ lights: [h.light({ brightness: 50 })] });
+  assert.equal(fake.state(LIGHT, 'levelControl').currentLevel, 127);
+
+  fake.state(LIGHT, 'levelControl').currentLevel = 177; // StepWithOnOff
+  await poll();
+
+  assert.equal(fake.state(LIGHT, 'levelControl').currentLevel, 127);
+});
+
+test('a polled colour reaches the xy values and both colour modes', async () => {
+  const { fake, poll } = await setupDevices({ lights: [h.light()] });
+  const colour = fake.state(LIGHT, 'colorControl');
+  Object.assign(colour, { currentX: 41943, currentY: 21627, colorMode: 1, enhancedColorMode: 1 });
+
+  await poll({ colourMode: 'COLOUR', hue: 240, saturation: 100 });
+
+  const { colorMode, enhancedColorMode, currentX, currentY } = fake.state(LIGHT, 'colorControl');
+  assert.deepEqual([colorMode, enhancedColorMode], [0, 0]);
+  assert.deepEqual([(currentX / 65536).toFixed(2), (currentY / 65536).toFixed(2)], ['0.15', '0.06']);
+});
+
+test('a missing reading is null over Matter, never 0°C', async () => {
+  const { fake } = await setup({
+    zones: [h.zone({ currentTemperature: undefined, targetTemperature: undefined })],
+  });
+
+  assert.equal(fake.state(HEATING).localTemperature, null);
+  assert.equal(fake.state(HEATING).occupiedHeatingSetpoint, 2000);
+});
+
 // ---- Light colour conversion -----------------------------------------------
 
 test('xy colours convert to the hue and saturation Hive takes', () => {
@@ -372,4 +547,13 @@ test('xy colours convert to the hue and saturation Hive takes', () => {
   assert.deepEqual(hueSaturationFromXy(0.3, 0.6), { hue: 120, saturation: 100 });
   assert.deepEqual(hueSaturationFromXy(0.15, 0.06), { hue: 240, saturation: 100 });
   assert.equal(hueSaturationFromXy(0.3127, 0.329).saturation, 0);
+});
+
+test('hue and saturation convert to xy and back', () => {
+  const { hueSaturationFromXy, xyFromHueSaturation } = matterModule;
+  for (const [hue, saturation] of [[0, 100], [45, 65], [120, 100], [200, 90], [240, 100], [300, 40]]) {
+    const { x, y } = xyFromHueSaturation(hue, saturation);
+    const back = hueSaturationFromXy(x, y);
+    assert.ok(Math.abs(back.hue - hue) <= 1 && Math.abs(back.saturation - saturation) <= 1, `${hue}/${saturation} -> ${JSON.stringify(back)}`);
+  }
 });

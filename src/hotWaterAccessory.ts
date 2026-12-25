@@ -59,7 +59,7 @@ export class HiveHotWaterAccessory extends HiveAccessoryBase<HiveHotWater> {
         `Hot water boosted on for ${this.boostMinutes} minutes.`,
       );
     } else {
-      await this.platform.cancelHotWaterBoost(this.hiveId, latest.mode);
+      await this.platform.cancelHotWaterBoost(latest);
       latest.boosting = false;
       this.platform.log.info('Hot water boost cancelled.');
     }

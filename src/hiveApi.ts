@@ -46,8 +46,10 @@ export interface HiveHeatingZone {
   type: HiveHeatingType;
   name: string;
   online: boolean;
-  currentTemperature: number;
-  targetTemperature: number;
+  /** Absent when Hive sent no reading, which must not pass for a real 0°C. */
+  currentTemperature?: number;
+  /** Absent when Hive sent no target. */
+  targetTemperature?: number;
   /** While boosting, the mode the zone returns to when the boost ends. */
   mode: HiveMode;
   /** Whether a boost is currently active. */
@@ -167,6 +169,16 @@ function numeric(value: unknown): number | undefined {
   return finite(value);
 }
 
+/** The first of `names` that is not blank: Hive may send an empty name. */
+function firstName(...names: unknown[]): string {
+  for (const name of names) {
+    if (typeof name === 'string' && name.trim() !== '') {
+      return name.trim();
+    }
+  }
+  return 'Hive';
+}
+
 /** A percentage reading, or undefined if it is missing or out of range. */
 function percent(value: unknown): number | undefined {
   const n = finite(value);
@@ -258,7 +270,7 @@ export class HiveApi {
     return {
       id: p.id,
       type: 'activeplug',
-      name: p.state?.name ?? 'Plug',
+      name: firstName(p.state?.name, 'Plug'),
       online,
       on: p.state?.status === 'ON',
       ...(typeof props.inUse === 'boolean' ? { inUse: props.inUse } : {}),
@@ -272,7 +284,7 @@ export class HiveApi {
     const light: HiveLight = {
       id: p.id,
       type,
-      name: state.name ?? 'Light',
+      name: firstName(state.name, 'Light'),
       online,
       on: state.status === 'ON',
       brightness: percent(state.brightness) ?? 100,
@@ -314,7 +326,7 @@ export class HiveApi {
     return {
       id: p.id,
       type,
-      name: p.state?.name ?? (type === 'motionsensor' ? 'Motion Sensor' : 'Contact Sensor'),
+      name: firstName(p.state?.name, type === 'motionsensor' ? 'Motion Sensor' : 'Contact Sensor'),
       online,
       triggered: type === 'motionsensor' ? props.motion?.status === true : props.status === 'OPEN',
       ...(battery !== undefined ? { battery } : {}),
@@ -333,10 +345,10 @@ export class HiveApi {
     return {
       id: p.id,
       type: 'heating',
-      name: state.name ?? 'Heating',
+      name: firstName(state.name, 'Heating'),
       online,
-      currentTemperature: Number(props.temperature ?? 0),
-      targetTemperature: Number(state.target ?? state.heat ?? 20),
+      currentTemperature: numeric(props.temperature),
+      targetTemperature: numeric(state.target) ?? numeric(state.heat),
       mode,
       boosting,
       heating: props.working === true,
@@ -375,7 +387,7 @@ export class HiveApi {
     return {
       ...this.parseHeating(p, online),
       type: 'trvcontrol',
-      name: p.state?.name ?? props.zoneName ?? 'Radiator Valve',
+      name: firstName(p.state?.name, props.zoneName, 'Radiator Valve'),
       ...(levels.length ? { battery: Math.min(...levels) } : {}),
     };
   }
@@ -389,7 +401,7 @@ export class HiveApi {
     // Without it, SCHEDULE is the safe place to return to: sending BOOST back
     // as the mode to cancel to would ask Hive for a boost with no duration.
     const mode: HiveMode = boosting ? props.previous?.mode ?? 'SCHEDULE' : rawMode;
-    const baseName = state.name ?? 'Hot Water';
+    const baseName = firstName(state.name, 'Hot Water');
     // Hive often names the hot water product the same as a heating zone (e.g.
     // "Downstairs"), which collides with that zone's thermostat in HomeKit.
     // Append "Hot Water" for clarity unless it's already in the name.
@@ -503,6 +515,23 @@ export class HiveApi {
   setLight(light: Pick<HiveLight, 'id' | 'type'>, change: HiveLightChange): Promise<void> {
     return this.setNodeState(light.type, light.id, lightPayload(light, change));
   }
+}
+
+/** Record an accepted mode change on a zone's state, ahead of the next poll. */
+export function applyHeatingMode(zone: HiveHeatingZone, mode: HiveMode): void {
+  zone.mode = mode;
+  zone.boosting = false;
+}
+
+/**
+ * Record an accepted target change likewise. A zone on its schedule stays
+ * there (see {@link HiveApi.setHeatingTarget}); anything else is now MANUAL.
+ */
+export function applyHeatingTarget(zone: HiveHeatingZone, temp: number): void {
+  if (zone.mode !== 'SCHEDULE' || zone.boosting) {
+    applyHeatingMode(zone, 'MANUAL');
+  }
+  zone.targetTemperature = temp;
 }
 
 /**

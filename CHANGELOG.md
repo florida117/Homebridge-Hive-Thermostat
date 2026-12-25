@@ -2,6 +2,40 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Changed
+- **Devices added in the Hive app now appear without a restart**, on the next
+  poll.
+- **Turning off "Enable Matter Accessories" now removes them.** They used to
+  stay in your Matter app, frozen and unresponsive.
+
+### Fixed
+- **One Matter thermostat that failed to start took the others down with it**
+  until Homebridge restarted. The others are now left alone, and the log names
+  the one that failed.
+- **Devices with names over 32 characters never appeared over Matter** on most
+  Homebridge versions. Their Matter name is now shortened to fit.
+- **A HomeKit scene setting a zone to Auto and a temperature could leave it in
+  Manual**, and one setting it to Off could leave the heating on. The two are
+  now carried out together.
+- **Matter could keep showing the wrong state**: a change Hive had refused, a
+  hot water boost that never started, a colour since changed in the Hive app, a
+  brightness set by a command Homebridge does not pass on, or a device that
+  was offline at startup or that Hive no longer lists.
+- **Matter commands sent in quick succession were lost or misread**, such as
+  turning a light on and then dimming it, or choosing Auto and then a
+  temperature.
+- **Switching hot water off with no boost running could undo a change made in
+  the Hive app**, such as turning hot water off for a holiday. It now does
+  nothing unless there is a boost to cancel.
+- **A missing temperature was shown as 0°C**, which could set off automations.
+  The last real reading is kept; with none yet, HomeKit shows No Response.
+- **Colour bulbs showing white appeared in their last colour** in the Home app.
+- **A device with a blank name stopped the whole plugin from starting.**
+- **A very large `pollInterval` polled Hive continuously.** It is now capped at
+  300 seconds, as in the settings form.
+
 ## [1.3.3] - 2026-11-12
 
 ### Changed

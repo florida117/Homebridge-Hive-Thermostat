@@ -23,12 +23,24 @@
 
 import { PlatformAccessory, Service, CharacteristicValue } from 'homebridge';
 import type { HiveThermostatPlatform } from './platform';
-import { HiveHeatingType, HiveHeatingZone, HiveMode } from './hiveApi';
+import {
+  HiveHeatingType,
+  HiveHeatingZone,
+  HiveMode,
+  applyHeatingMode,
+  applyHeatingTarget,
+} from './hiveApi';
 import { HIVE_MIN_TEMP, HIVE_MAX_TEMP, HIVE_TEMP_STEP, clampTarget } from './settings';
 import { HiveAccessoryBase } from './accessoryBase';
 
+/** How long to wait for the other half of a mode/temperature pair. */
+const CHANGE_GATHER_MS = 100;
+
+type PendingChange = { mode?: HiveMode; target?: number; write: Promise<void> };
+
 export class HiveHeatingAccessory extends HiveAccessoryBase<HiveHeatingZone> {
   private readonly service: Service;
+  private pending?: PendingChange;
 
   constructor(
     platform: HiveThermostatPlatform,
@@ -73,12 +85,12 @@ export class HiveHeatingAccessory extends HiveAccessoryBase<HiveHeatingZone> {
         maxValue: HIVE_MAX_TEMP,
         minStep: HIVE_TEMP_STEP,
       })
-      .onGet(() => this.guard(() => clampTarget(this.latest!.targetTemperature)))
+      .onGet(() => this.guard(() => clampTarget(this.reading(this.latest!.targetTemperature))))
       .onSet((v) => this.setTargetTemp(v));
 
     this.service
       .getCharacteristic(Characteristic.CurrentTemperature)
-      .onGet(() => this.guard(() => this.latest!.currentTemperature));
+      .onGet(() => this.guard(() => this.reading(this.latest!.currentTemperature)));
 
     this.service
       .getCharacteristic(Characteristic.TemperatureDisplayUnits)
@@ -94,14 +106,23 @@ export class HiveHeatingAccessory extends HiveAccessoryBase<HiveHeatingZone> {
     }
     const { Characteristic } = this.platform;
 
-    this.service.updateCharacteristic(
-      Characteristic.CurrentTemperature,
-      zone.currentTemperature,
-    );
-    this.service.updateCharacteristic(
-      Characteristic.TargetTemperature,
-      clampTarget(zone.targetTemperature),
-    );
+    if (zone.currentTemperature === undefined) {
+      this.service.updateCharacteristic(
+        Characteristic.CurrentTemperature,
+        this.communicationFailure(),
+      );
+    } else {
+      this.service.updateCharacteristic(
+        Characteristic.CurrentTemperature,
+        zone.currentTemperature,
+      );
+    }
+    if (zone.targetTemperature !== undefined) {
+      this.service.updateCharacteristic(
+        Characteristic.TargetTemperature,
+        clampTarget(zone.targetTemperature),
+      );
+    }
     this.service.updateCharacteristic(
       Characteristic.CurrentHeatingCoolingState,
       this.currentState(),
@@ -114,6 +135,14 @@ export class HiveHeatingAccessory extends HiveAccessoryBase<HiveHeatingZone> {
   }
 
   // ---- getters -------------------------------------------------------------
+
+  /** A temperature, or No Response when Hive has never sent one. */
+  private reading(temp: number | undefined): number {
+    if (temp === undefined) {
+      throw this.communicationFailure();
+    }
+    return temp;
+  }
 
   private currentState(): number {
     const { Characteristic } = this.platform;
@@ -137,33 +166,61 @@ export class HiveHeatingAccessory extends HiveAccessoryBase<HiveHeatingZone> {
   // ---- setters -------------------------------------------------------------
 
   private async setTargetState(value: CharacteristicValue): Promise<void> {
-    const latest = this.requireState();
-    const { Characteristic } = this.platform;
-    let mode: HiveMode;
+    const { TargetHeatingCoolingState } = this.platform.Characteristic;
     switch (value) {
-      case Characteristic.TargetHeatingCoolingState.OFF:
-        mode = 'OFF';
-        break;
-      case Characteristic.TargetHeatingCoolingState.AUTO:
-        mode = 'SCHEDULE';
-        break;
+      case TargetHeatingCoolingState.OFF:
+        return this.gather({ mode: 'OFF' });
+      case TargetHeatingCoolingState.AUTO:
+        return this.gather({ mode: 'SCHEDULE' });
       default:
-        mode = 'MANUAL';
+        return this.gather({ mode: 'MANUAL' });
     }
-    await this.platform.setHeatingMode(latest, mode);
-    latest.mode = mode;
-    this.platform.pollSoon();
   }
 
   private async setTargetTemp(value: CharacteristicValue): Promise<void> {
-    const latest = this.requireState();
-    await this.platform.setHeatingTarget(latest, value as number);
-    // A zone on its schedule stays there (see HiveApi.setHeatingTarget());
-    // anything else is now MANUAL.
-    if (latest.mode !== 'SCHEDULE' || latest.boosting) {
-      latest.mode = 'MANUAL';
+    return this.gather({ target: value as number });
+  }
+
+  /**
+   * Gather a mode or temperature write with its other half, and carry the pair
+   * out together; both writes settle with it. What a temperature means depends
+   * on the mode, and HomeKit runs a scene's two writes at the same time — so on
+   * its own the temperature would act on the mode the zone is leaving.
+   */
+  private gather(part: { mode?: HiveMode; target?: number }): Promise<void> {
+    this.requireState();
+    if (!this.pending) {
+      const pending = {} as PendingChange;
+      pending.write = new Promise((resolve) => setTimeout(resolve, CHANGE_GATHER_MS)).then(() => {
+        this.pending = undefined;
+        return this.send(pending).finally(() => this.platform.pollSoon());
+      });
+      this.pending = pending;
     }
-    latest.targetTemperature = value as number;
-    this.platform.pollSoon();
+    Object.assign(this.pending, part);
+    return this.pending.write;
+  }
+
+  private async send({ mode, target }: PendingChange): Promise<void> {
+    // The setters act on a copy: `latest` only moves once Hive has accepted.
+    const zone = { ...this.requireState() };
+    // MANUAL needs no write of its own when a temperature comes with it: a
+    // temperature off the schedule is sent as MANUAL anyway.
+    if (mode !== undefined && !(mode === 'MANUAL' && target !== undefined)) {
+      await this.platform.setHeatingMode(zone, mode);
+      applyHeatingMode(this.requireState(), mode);
+    }
+    // A temperature sent to a zone being turned off would turn it back on.
+    if (target !== undefined && mode !== 'OFF') {
+      if (mode !== undefined) {
+        applyHeatingMode(zone, mode);
+      }
+      await this.platform.setHeatingTarget(zone, target);
+      const latest = this.requireState();
+      if (mode !== undefined) {
+        applyHeatingMode(latest, mode);
+      }
+      applyHeatingTarget(latest, target);
+    }
   }
 }

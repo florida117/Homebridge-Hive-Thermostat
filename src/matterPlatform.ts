@@ -8,6 +8,8 @@ import {
   HiveMode,
   HivePlug,
   HiveSensor,
+  applyHeatingMode,
+  applyHeatingTarget,
 } from './hiveApi';
 import { hiveBrightness, kelvinToMireds } from './lightUnits';
 
@@ -20,7 +22,8 @@ type HiveMatterCommands = {
   setHeatingMode(zone: HiveHeatingZone, mode: HiveMode): Promise<void>;
   setHeatingTarget(zone: HiveHeatingZone, temp: number): Promise<void>;
   setHotWaterBoost(id: string, minutes: number): Promise<void>;
-  cancelHotWaterBoost(id: string, returnTo?: HiveMode): Promise<void>;
+  /** `hw` is the latest state known. */
+  cancelHotWaterBoost(hw: HiveHotWater): Promise<void>;
   setPlug(id: string, on: boolean): Promise<void>;
   setLight(light: Pick<HiveLight, 'id' | 'type'>, change: HiveLightChange): Promise<void>;
   pollSoon(delayMs?: number): void;
@@ -50,6 +53,15 @@ const COLOUR_GATHER_MS = 100;
 const COLOR_MODE = { HueSaturation: 0, Xy: 1, ColorTemperature: 2 } as const;
 
 const CELSIUS_TO_MATTER = 100;
+
+/** The longest device name Matter takes, in UTF-8 bytes. */
+const MAX_NAME_BYTES = 32;
+
+/**
+ * The setpoint an endpoint is created with when Hive has never sent a target;
+ * something has to be declared, and the first one Hive sends replaces it.
+ */
+const DEFAULT_TARGET = 20;
 
 /** Writes per attribute that may be awaiting their echo; see pendingEcho. */
 const MAX_PENDING_ECHOES = 8;
@@ -121,6 +133,15 @@ export class HiveMatterPlatform {
    * the life of the process.
    */
   private readonly failedRegistrations = new Set<string>();
+  /**
+   * Accessories registered but not yet seen live, by UUID. Homebridge returns
+   * from a registration before the endpoint exists and drops state written to
+   * it until then, so nothing is written — or recorded as written — for one of
+   * these; see isLive().
+   */
+  private readonly awaitingEndpoint = new Set<string>();
+  /** The most recent command issued for each device's latest state. */
+  private readonly lastCommand = new WeakMap<object, symbol>();
   /** Resolved once per registration by composeThermostat(). */
   private thermostat?: ThermostatComposition;
 
@@ -206,9 +227,13 @@ export class HiveMatterPlatform {
     return this.api.isMatterEnabled?.() === true && !!this.api.matter;
   }
 
-  /** Whether register() still has something to do: call it again until not. */
-  get needsRegistration(): boolean {
-    return this.enabled && (!this.registered || this.failedRegistrations.size > 0);
+  /** Whether register() has something to do for `state`. */
+  needsRegistration(state: MatterState): boolean {
+    return this.enabled && (
+      !this.registered ||
+      this.failedRegistrations.size > 0 ||
+      this.liveUuids(state).some((uuid) => !this.cached.has(uuid))
+    );
   }
 
   configureAccessory(accessory: MatterAccessory<HiveMatterContext>): void {
@@ -217,14 +242,15 @@ export class HiveMatterPlatform {
 
   /**
    * Register the Matter accessories for `state`. Once that has been done, a
-   * later call only retries the accessories whose registration threw.
+   * later call only registers what is missing: accessories whose registration
+   * threw, and devices added to the account since.
    */
   async register(state: MatterState): Promise<void> {
     if (!this.enabled) {
       return;
     }
     if (this.registered) {
-      await this.retryFailedRegistrations(state);
+      await this.registerMissing(state);
       return;
     }
 
@@ -277,32 +303,30 @@ export class HiveMatterPlatform {
   }
 
   /**
-   * Try again to register the accessories in `state` whose registration threw.
-   * A product that has left the account since is dropped instead.
+   * Register the accessories in `state` that are not registered: new devices,
+   * and those whose registration threw. A product that threw and has left the
+   * account since is dropped instead.
    */
-  private async retryFailedRegistrations(state: MatterState): Promise<void> {
-    if (this.failedRegistrations.size === 0) {
-      return;
-    }
-    const failed = (uuid: string) => this.failedRegistrations.has(uuid);
-    const retry: MatterState = {
-      zones: state.zones.filter((zone) => failed(this.heatingUuid(zone.id))),
-      hotWater: state.hotWater.filter((hw) => failed(this.hotWaterUuid(hw.id))),
-      plugs: (state.plugs ?? []).filter((plug) => failed(this.plugUuid(plug.id))),
-      lights: (state.lights ?? []).filter((light) => failed(this.lightUuid(light.id))),
-      sensors: (state.sensors ?? []).filter((sensor) => failed(this.sensorUuid(sensor.id))),
+  private async registerMissing(state: MatterState): Promise<void> {
+    const missing = (uuid: string) => this.failedRegistrations.has(uuid) || !this.cached.has(uuid);
+    const wanted: MatterState = {
+      zones: state.zones.filter((zone) => missing(this.heatingUuid(zone.id))),
+      hotWater: state.hotWater.filter((hw) => missing(this.hotWaterUuid(hw.id))),
+      plugs: (state.plugs ?? []).filter((plug) => missing(this.plugUuid(plug.id))),
+      lights: (state.lights ?? []).filter((light) => missing(this.lightUuid(light.id))),
+      sensors: (state.sensors ?? []).filter((sensor) => missing(this.sensorUuid(sensor.id))),
     };
-    const retrying = new Set(this.liveUuids(retry));
+    const uuids = new Set(this.liveUuids(wanted));
     for (const uuid of this.failedRegistrations) {
-      if (!retrying.has(uuid)) {
+      if (!uuids.has(uuid)) {
         this.failedRegistrations.delete(uuid);
       }
     }
-    if (retrying.size === 0) {
+    if (uuids.size === 0) {
       return;
     }
-    await this.registerAndVerify(this.api.matter!, retry);
-    await this.pushLatest(retry);
+    await this.registerAndVerify(this.api.matter!, wanted);
+    await this.pushLatest(wanted);
   }
 
   /** The UUID of every accessory `state` calls for. */
@@ -317,46 +341,58 @@ export class HiveMatterPlatform {
   }
 
   /**
-   * Register the accessories in `state`, then check that the thermostats came
-   * online.
+   * Register the accessories in `state`, then check that they came online.
    *
-   * The feature set is derived rather than guessed, so verification is
-   * normally just a health check. It is still wired to a retry, because the
-   * one thing composeThermostat() cannot derive is a Homebridge generation
-   * that does not exist yet: a future release that pre-composes the device
-   * type differently would land us on the wrong side of the Presets decision,
-   * matter.js would reject the endpoint for conformance, and a thermostat
-   * that fails validation never enters the live accessory map — its state
-   * stays unreadable for the life of the process. Flipping the one derived
-   * bit and re-registering costs a few seconds at startup and turns that
-   * dead accessory back into a working one.
+   * Homebridge reports an endpoint matter.js rejects only in its own log, so
+   * this is the one place the plugin can notice. For a thermostat there is also
+   * something to try. Where the plugin cannot compose the feature set itself it
+   * is derived, and the one thing composeThermostat() cannot derive is a
+   * Homebridge generation that does not exist yet: a future release that
+   * pre-composes the device type differently would land us on the wrong side of
+   * the Presets decision. Flipping that one derived bit and re-registering
+   * costs a few seconds at startup and turns a dead accessory back into a
+   * working one. Where the plugin did compose the features there is nothing to
+   * flip: it left Presets out, so declaring them can only be rejected.
    *
-   * A thermostat whose registration threw is left out of the check: it says
-   * nothing about Presets, and it is retried as it was on a later poll.
+   * Only the thermostats that did not come online are rebuilt. The others are
+   * healthy as they are, and one bad endpoint must not take them down.
+   *
+   * An accessory whose registration threw is left out of the check: it is
+   * retried as it was on a later poll.
    */
   private async registerAndVerify(matter: MatterAPI, state: MatterState): Promise<void> {
     const threw = await this.registerWith(matter, state);
-    const zones = state.zones.filter((zone) => !threw.has(this.heatingUuid(zone.id)));
-    if (zones.length === 0 || (await this.verifyThermostats(matter, { zones }))) {
-      return;
-    }
-    this.log.warn(
-      `Hive: thermostat endpoint(s) did not come online with Presets=${this.thermostat!.presets}. ` +
-        'Retrying once with the opposite setting.',
-    );
-    this.thermostat = { ...this.thermostat!, presets: !this.thermostat!.presets };
-    // Only the thermostats are rebuilt; the other endpoints are healthy.
-    const thermostats = new Set(zones.map((zone) => this.heatingUuid(zone.id)));
-    await this.unregisterCached(matter, (uuid) => thermostats.has(uuid));
-    await this.registerWith(matter, { zones, hotWater: [] });
-    if (!(await this.verifyThermostats(matter, { zones }))) {
-      this.log.error(
-        'Hive: thermostat endpoint(s) did not come online. Please open a GitHub ' +
-          'issue with the Homebridge log and your Homebridge version.',
+    const registered = this.liveUuids(state).filter((uuid) => !threw.has(uuid));
+    let missing = await this.verifyOnline(matter, registered);
+
+    const zones = state.zones.filter((zone) => missing.has(this.heatingUuid(zone.id)));
+    const composition = this.thermostat!;
+    if (zones.length > 0 && !composition.composed) {
+      this.log.warn(
+        `Hive: thermostat endpoint(s) did not come online with Presets=${composition.presets}. ` +
+          'Retrying once with the opposite setting.',
       );
-    } else {
-      this.log.info(
-        `Hive: thermostat endpoint(s) online with Presets=${this.thermostat.presets}.`,
+      const uuids = new Set(zones.map((zone) => this.heatingUuid(zone.id)));
+      this.thermostat = { ...composition, presets: !composition.presets };
+      await this.unregisterCached(matter, (uuid) => uuids.has(uuid));
+      await this.waitUntilGone(matter, uuids);
+      await this.registerWith(matter, { zones, hotWater: [] });
+      const stillMissing = await this.verifyOnline(matter, [...uuids]);
+      if (stillMissing.size < uuids.size) {
+        this.log.info(
+          `Hive: thermostat endpoint(s) online with Presets=${this.thermostat.presets}.`,
+        );
+      } else {
+        this.thermostat = composition;
+      }
+      missing = new Set([...missing].filter((uuid) => !uuids.has(uuid) || stillMissing.has(uuid)));
+    }
+
+    if (missing.size > 0) {
+      const names = [...missing].map((uuid) => `"${this.cached.get(uuid)?.displayName ?? uuid}"`);
+      this.log.error(
+        `Hive: Matter accessories did not come online: ${names.join(', ')}. The others are ` +
+          'unaffected. Please open a GitHub issue with the Homebridge log and your Homebridge version.',
       );
     }
   }
@@ -387,6 +423,12 @@ export class HiveMatterPlatform {
     }
     for (const sensor of state.sensors ?? []) {
       await push(this.updateSensor(this.latestSensors.get(sensor.id) ?? sensor));
+    }
+    // Send it all once more on the next poll. Homebridge may still be
+    // rebuilding a restored endpoint whose shape changed; it loses what is
+    // written meanwhile, and starts the new one from its own cache.
+    for (const uuid of this.liveUuids(state)) {
+      this.forgetWritten(uuid);
     }
   }
 
@@ -486,6 +528,7 @@ export class HiveMatterPlatform {
       }
       this.failedRegistrations.delete(accessory.UUID);
       this.cached.set(accessory.UUID, accessory);
+      this.awaitingEndpoint.add(accessory.UUID);
       // A fresh endpoint starts from the cluster values passed here, so a
       // baseline recorded while it was missing must not suppress the next push.
       this.forgetWritten(accessory.UUID);
@@ -515,6 +558,7 @@ export class HiveMatterPlatform {
     }
     for (const accessory of previous) {
       this.cached.delete(accessory.UUID);
+      this.awaitingEndpoint.delete(accessory.UUID);
       // A fresh endpoint starts from the cluster values passed at
       // registration, so the change-detection baseline must not survive it.
       this.forgetWritten(accessory.UUID);
@@ -595,44 +639,53 @@ export class HiveMatterPlatform {
   }
 
   /**
-   * Poll each heating zone's Matter state until it is readable (endpoint is
-   * live) or a short deadline passes. Returns true only when every thermostat
-   * came online — a failed endpoint never becomes readable.
-   *
-   * `getAccessoryState` is optional at runtime (older Homebridge has no such
-   * method). Without it there is nothing to observe, so report success rather
-   * than burn the whole deadline and then cry wolf about healthy endpoints on
-   * every single startup.
+   * Whether the endpoint for `uuid` exists yet. `getAccessoryState` is optional
+   * at runtime (older Homebridge has no such method). Without it there is
+   * nothing to observe, so the endpoint is assumed to be there.
    */
-  private async verifyThermostats(
-    matter: MatterAPI,
-    state: { zones: HiveHeatingZone[] },
-  ): Promise<boolean> {
-    if (typeof matter.getAccessoryState !== 'function') {
-      this.log.debug(
-        'Hive: this Homebridge cannot read back Matter state; skipping thermostat verification.',
-      );
+  private async isLive(uuid: string): Promise<boolean> {
+    if (!this.awaitingEndpoint.has(uuid)) {
       return true;
     }
-    const pending = new Set(state.zones.map((z) => this.heatingUuid(z.id)));
-    const deadlineMs = Date.now() + VERIFY_DEADLINE_MS;
-    while (pending.size > 0 && Date.now() < deadlineMs) {
+    const matter = this.api.matter!;
+    const accessory = this.cached.get(uuid);
+    if (accessory && typeof matter.getAccessoryState === 'function') {
+      try {
+        const state = await matter.getAccessoryState(uuid, this.stateCluster(matter, accessory));
+        if (!state || Object.keys(state).length === 0) {
+          return false;
+        }
+      } catch {
+        return false; // not ready, or failed
+      }
+    }
+    this.awaitingEndpoint.delete(uuid);
+    return true;
+  }
+
+  /**
+   * Wait until the endpoints in `uuids` are live, or a short deadline passes.
+   * Returns those that are not: an endpoint matter.js rejected never is.
+   */
+  private async verifyOnline(matter: MatterAPI, uuids: string[]): Promise<Set<string>> {
+    if (typeof matter.getAccessoryState !== 'function') {
+      this.log.debug(
+        'Hive: this Homebridge cannot read back Matter state; skipping verification.',
+      );
+    }
+    const pending = new Set(uuids);
+    const deadline = Date.now() + VERIFY_DEADLINE_MS;
+    for (;;) {
       for (const uuid of [...pending]) {
-        try {
-          const st = await matter.getAccessoryState(uuid, matter.clusterNames.Thermostat);
-          if (st && Object.keys(st).length > 0) {
-            pending.delete(uuid);
-          }
-        } catch {
-          /* endpoint not ready (or failed) — keep polling until the deadline */
+        if (await this.isLive(uuid)) {
+          pending.delete(uuid);
         }
       }
-      if (pending.size === 0) {
-        break;
+      if (pending.size === 0 || Date.now() >= deadline) {
+        return pending;
       }
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      await new Promise((resolve) => setTimeout(resolve, 100));
     }
-    return pending.size === 0;
   }
 
   async updateHeating(zone: HiveHeatingZone): Promise<void> {
@@ -675,14 +728,18 @@ export class HiveMatterPlatform {
       this.forgetWritten(uuid, 'state');
     }
 
-    const heatingSetpoint = this.toMatterTemperature(clampTarget(zone.targetTemperature));
+    const heatingSetpoint = zone.targetTemperature === undefined
+      ? undefined
+      : this.toMatterTemperature(clampTarget(zone.targetTemperature));
     const coolingSetpoint = this.toMatterTemperature(COOL_MAX_TEMP);
-    this.expectEcho(uuid, 'occupiedHeatingSetpoint', heatingSetpoint);
+    if (heatingSetpoint !== undefined) {
+      this.expectEcho(uuid, 'occupiedHeatingSetpoint', heatingSetpoint);
+    }
     this.expectEcho(uuid, 'occupiedCoolingSetpoint', coolingSetpoint);
 
     await this.writeIfChanged(uuid, cluster, {
-      localTemperature: this.toMatterTemperature(zone.currentTemperature),
-      occupiedHeatingSetpoint: heatingSetpoint,
+      localTemperature: this.localTemperature(zone),
+      ...(heatingSetpoint !== undefined ? { occupiedHeatingSetpoint: heatingSetpoint } : {}),
       thermostatRunningMode: zone.heating
         ? Thermostat.ThermostatRunningMode.Heat
         : Thermostat.ThermostatRunningMode.Off,
@@ -722,24 +779,28 @@ export class HiveMatterPlatform {
     const matter = this.api.matter!;
     const uuid = this.hotWaterUuid(hw.id);
     await this.writeReachable(uuid, hw.online);
-    await this.writeIfChanged(uuid, matter.clusterNames.OnOff, { onOff: hw.boosting });
+    await this.writeIfChanged(uuid, matter.clusterNames.OnOff, { onOff: hw.boosting }, 'onOff');
   }
 
   /**
-   * Report every accessory as unreachable while Hive is not answering. The
-   * next update for each puts its real reachability back.
+   * Report accessories as unreachable: all of them while Hive is not
+   * answering, or those whose product is not among the ids Hive `reported`.
+   * The next update for each puts its real reachability back.
    */
-  async markUnreachable(): Promise<void> {
+  async markUnreachable(reported: ReadonlySet<string> = new Set()): Promise<void> {
     if (!this.enabled || !this.registered) {
       return;
     }
-    await Promise.all([
-      ...[...this.latestHeating.keys()].map((id) => this.writeReachable(this.heatingUuid(id), false)),
-      ...[...this.latestHotWater.keys()].map((id) => this.writeReachable(this.hotWaterUuid(id), false)),
-      ...[...this.latestPlugs.keys()].map((id) => this.writeReachable(this.plugUuid(id), false)),
-      ...[...this.latestLights.keys()].map((id) => this.writeReachable(this.lightUuid(id), false)),
-      ...[...this.latestSensors.keys()].map((id) => this.writeReachable(this.sensorUuid(id), false)),
-    ]);
+    const gone = (latest: Map<string, unknown>, uuid: (id: string) => string) =>
+      [...latest.keys()].filter((id) => !reported.has(id)).map((id) => uuid(id));
+    const uuids = [
+      ...gone(this.latestHeating, (id) => this.heatingUuid(id)),
+      ...gone(this.latestHotWater, (id) => this.hotWaterUuid(id)),
+      ...gone(this.latestPlugs, (id) => this.plugUuid(id)),
+      ...gone(this.latestLights, (id) => this.lightUuid(id)),
+      ...gone(this.latestSensors, (id) => this.sensorUuid(id)),
+    ];
+    await Promise.all(uuids.map((uuid) => this.writeReachable(uuid, false)));
   }
 
   async updatePlug(plug: HivePlug): Promise<void> {
@@ -756,6 +817,11 @@ export class HiveMatterPlatform {
   /**
    * Push a light's state. On/off, level and colour are separate writes with
    * their own change detection, so a dimmer move does not resend the colour.
+   *
+   * ⚠️ That detection also looks at the endpoint itself. Homebridge has no
+   * handler for some commands (StepWithOnOff and MoveWithOnOff among them), so
+   * matter.js moves the endpoint without this plugin hearing of it, and against
+   * the last payload alone the light would look unchanged and stay wrong.
    */
   async updateLight(light: HiveLight): Promise<void> {
     this.latestLights.set(light.id, light);
@@ -765,8 +831,8 @@ export class HiveMatterPlatform {
     const matter = this.api.matter!;
     const uuid = this.lightUuid(light.id);
     await this.writeReachable(uuid, light.online);
-    await this.writeIfChanged(uuid, matter.clusterNames.OnOff, { onOff: light.on }, 'onOff');
-    await this.writeIfChanged(
+    await this.writeIfDrifted(uuid, matter.clusterNames.OnOff, { onOff: light.on }, 'onOff');
+    await this.writeIfDrifted(
       uuid,
       matter.clusterNames.LevelControl,
       { currentLevel: toMatterLevel(light.brightness) },
@@ -774,7 +840,7 @@ export class HiveMatterPlatform {
     );
     const colour = this.colourState(light);
     if (colour) {
-      await this.writeIfChanged(uuid, matter.clusterNames.ColorControl, colour, 'colour');
+      await this.writeIfDrifted(uuid, matter.clusterNames.ColorControl, colour, 'colour');
     }
   }
 
@@ -833,12 +899,66 @@ export class HiveMatterPlatform {
     part = '',
   ): Promise<boolean> {
     const encoded = JSON.stringify(state);
-    if (this.lastWritten.get(this.writeKey(uuid, part)) === encoded) {
+    if (this.lastWritten.get(this.writeKey(uuid, part)) === encoded || !(await this.isLive(uuid))) {
       return false;
     }
     await this.api.matter!.updateAccessoryState(uuid, cluster, state);
     this.lastWritten.set(this.writeKey(uuid, part), encoded);
     return true;
+  }
+
+  /** writeIfChanged(), but also when the endpoint no longer holds `state`. */
+  private async writeIfDrifted(
+    uuid: string,
+    cluster: string,
+    state: Record<string, unknown>,
+    part: string,
+  ): Promise<void> {
+    const matter = this.api.matter!;
+    if (this.lastWritten.has(this.writeKey(uuid, part)) && typeof matter.getAccessoryState === 'function') {
+      const held = await matter.getAccessoryState(uuid, cluster);
+      if (held && Object.entries(state).some(([name, value]) => held[name] !== value)) {
+        this.forgetWritten(uuid, part);
+      }
+    }
+    await this.writeIfChanged(uuid, cluster, state, part);
+  }
+
+  /**
+   * Send Hive a command for `latest`, the state the next command will act on.
+   *
+   * `apply` records the change there at once rather than when a poll confirms
+   * it: a controller sends commands faster than Hive answers, and each builds
+   * on the one before. If Hive refuses, `latest` gets its old values back,
+   * unless a later command has built on it since; the next poll settles that.
+   *
+   * Either way the endpoint no longer holds what was last written to it, so
+   * the baselines for `parts` go, and the next poll confirms or corrects it.
+   */
+  private async command<T extends object>(
+    uuid: string,
+    parts: string[],
+    latest: T,
+    apply: (state: T) => void,
+    send: (before: T) => Promise<void>,
+  ): Promise<void> {
+    const before = { ...latest };
+    const id = Symbol('command');
+    this.lastCommand.set(latest, id);
+    apply(latest);
+    try {
+      await send(before);
+    } catch (err) {
+      if (this.lastCommand.get(latest) === id) {
+        Object.assign(latest, before);
+      }
+      throw err;
+    } finally {
+      for (const part of parts) {
+        this.forgetWritten(uuid, part);
+      }
+      this.commands.pollSoon();
+    }
   }
 
   /**
@@ -913,9 +1033,20 @@ export class HiveMatterPlatform {
   }
 
   private heatingAccessory(zone: HiveHeatingZone): MatterAccessory<HiveMatterContext> {
+    const setTarget = (temp: number) => {
+      const latest = this.currentZone(zone);
+      return this.command(
+        this.heatingUuid(zone.id),
+        ['mode', 'state'],
+        latest,
+        (state) => applyHeatingTarget(state, temp),
+        // What a target means depends on the mode it was set in.
+        (before) => this.commands.setHeatingTarget(before, temp),
+      );
+    };
     return {
       UUID: this.heatingUuid(zone.id),
-      displayName: zone.name,
+      displayName: matterName(zone.name),
       // Built from Homebridge's bridge-provided type so Matter behavior classes
       // come from the running Homebridge instance, not this plugin's dependency
       // tree — composed with our own feature set where that is supported. See
@@ -937,11 +1068,14 @@ export class HiveMatterPlatform {
             if (this.isEcho(this.heatingUuid(zone.id), 'systemMode', systemMode)) {
               return;
             }
-            await this.commands.setHeatingMode(
+            const mode = this.hiveModeFromMatter(systemMode);
+            await this.command(
+              this.heatingUuid(zone.id),
+              ['mode', 'state'],
               this.currentZone(zone),
-              this.hiveModeFromMatter(systemMode),
+              (state) => applyHeatingMode(state, mode),
+              (before) => this.commands.setHeatingMode(before, mode),
             );
-            this.commands.pollSoon();
           },
           occupiedHeatingSetpointChange: async ({ occupiedHeatingSetpoint }) => {
             // Two ways this is not a user asking for a temperature: our own
@@ -958,11 +1092,7 @@ export class HiveMatterPlatform {
             ) {
               return;
             }
-            await this.commands.setHeatingTarget(
-              this.currentZone(zone),
-              occupiedHeatingSetpoint / CELSIUS_TO_MATTER,
-            );
-            this.commands.pollSoon();
+            await setTarget(occupiedHeatingSetpoint / CELSIUS_TO_MATTER);
           },
           // Hive cannot cool, but Cooling is live on every Homebridge (it is
           // what keeps AutoMode legal — see THERMOSTAT_FEATURES), so a
@@ -997,10 +1127,8 @@ export class HiveMatterPlatform {
             // cooling setpoint first, making the heating half collateral of a
             // cooling write. Either way the heating change only reaches Hive
             // from here. `amount` is a delta in 0.1°C steps.
-            const current = this.currentZone(zone);
-            const target = clampTarget(clampTarget(current.targetTemperature) + amount / 10);
-            await this.commands.setHeatingTarget(current, target);
-            this.commands.pollSoon();
+            const current = this.currentZone(zone).targetTemperature ?? DEFAULT_TARGET;
+            await setTarget(clampTarget(clampTarget(current) + amount / 10));
           },
         },
       },
@@ -1011,9 +1139,22 @@ export class HiveMatterPlatform {
     matter: MatterAPI,
     hw: HiveHotWater,
   ): MatterAccessory<HiveMatterContext> {
+    const uuid = this.hotWaterUuid(hw.id);
+    const setBoost = (boosting: boolean) =>
+      this.command(
+        uuid,
+        ['onOff'],
+        this.current(hw),
+        (state) => {
+          state.boosting = boosting;
+        },
+        (before) => (boosting
+          ? this.commands.setHotWaterBoost(hw.id, this.hotWaterBoostMinutes)
+          : this.commands.cancelHotWaterBoost(before)),
+      );
     return {
-      UUID: this.hotWaterUuid(hw.id),
-      displayName: hw.name,
+      UUID: uuid,
+      displayName: matterName(hw.name),
       deviceType: matter.deviceTypes.OnOffOutlet,
       manufacturer: 'Hive',
       model: 'Hot Water Boost',
@@ -1024,14 +1165,8 @@ export class HiveMatterPlatform {
       },
       handlers: {
         onOff: {
-          on: async () => {
-            await this.commands.setHotWaterBoost(hw.id, this.hotWaterBoostMinutes);
-            this.commands.pollSoon();
-          },
-          off: async () => {
-            await this.commands.cancelHotWaterBoost(hw.id, this.current(hw).mode);
-            this.commands.pollSoon();
-          },
+          on: () => setBoost(true),
+          off: () => setBoost(false),
           // ⚠️ Deliberately empty. matter.js carries out a toggle by calling
           // on() or off(), which Homebridge routes to the handlers above — so
           // acting here as well sent Hive every toggle twice.
@@ -1043,16 +1178,19 @@ export class HiveMatterPlatform {
 
   private plugAccessory(matter: MatterAPI, plug: HivePlug): MatterAccessory<HiveMatterContext> {
     const uuid = this.plugUuid(plug.id);
-    const set = async (on: boolean) => {
-      await this.commands.setPlug(plug.id, on);
-      // The endpoint has moved to the commanded state; let the next poll
-      // confirm or correct it rather than skip it as unchanged.
-      this.forgetWritten(uuid, 'onOff');
-      this.commands.pollSoon();
-    };
+    const set = (on: boolean) =>
+      this.command(
+        uuid,
+        ['onOff'],
+        this.latestPlugs.get(plug.id) ?? plug,
+        (state) => {
+          state.on = on;
+        },
+        () => this.commands.setPlug(plug.id, on),
+      );
     return {
       UUID: uuid,
-      displayName: plug.name,
+      displayName: matterName(plug.name),
       deviceType: matter.deviceTypes.OnOffOutlet,
       manufacturer: 'Hive',
       model: 'Active Plug',
@@ -1083,11 +1221,14 @@ export class HiveMatterPlatform {
   private lightAccessory(matter: MatterAPI, light: HiveLight): MatterAccessory<HiveMatterContext> {
     const uuid = this.lightUuid(light.id);
     const current = () => this.latestLights.get(light.id) ?? light;
-    const send = async (change: HiveLightChange, part: string) => {
-      await this.commands.setLight(current(), change);
-      this.forgetWritten(uuid, part);
-      this.commands.pollSoon();
-    };
+    const send = (change: HiveLightChange, ...parts: string[]) =>
+      this.command(
+        uuid,
+        parts,
+        current(),
+        (state) => applyLightChange(state, change),
+        (before) => this.commands.setLight(before, change),
+      );
     const setOn = (on: boolean) => send({ on }, 'onOff');
     const setLevel = async (level: number, withOnOff: boolean) => {
       if (level <= 0) {
@@ -1101,8 +1242,7 @@ export class HiveMatterPlatform {
         this.forgetWritten(uuid, 'level');
         return;
       }
-      await send({ brightness: hiveBrightness(fromMatterLevel(level)) }, 'level');
-      this.forgetWritten(uuid, 'onOff');
+      await send({ brightness: hiveBrightness(fromMatterLevel(level)) }, 'level', 'onOff');
     };
     // Continuous moves end wherever the controller stops them, which Hive has
     // no command for; the next poll puts the level back to what Hive has.
@@ -1158,7 +1298,7 @@ export class HiveMatterPlatform {
 
     return {
       UUID: uuid,
-      displayName: light.name,
+      displayName: matterName(light.name),
       deviceType,
       manufacturer: 'Hive',
       model: 'Active Light',
@@ -1237,12 +1377,17 @@ export class HiveMatterPlatform {
         if (!light) {
           return;
         }
-        await this.commands.setLight(light, {
+        const change = {
           hue: entry.hue ?? light.hue ?? 0,
           saturation: entry.saturation ?? light.saturation ?? 100,
-        });
-        this.forgetWritten(this.lightUuid(id), 'colour');
-        this.commands.pollSoon();
+        };
+        await this.command(
+          this.lightUuid(id),
+          ['colour'],
+          light,
+          (state) => applyLightChange(state, change),
+          (before) => this.commands.setLight(before, change),
+        );
       });
       this.pendingColour.set(id, entry);
       pending = entry;
@@ -1254,6 +1399,10 @@ export class HiveMatterPlatform {
   /**
    * A light's ColorControl attributes, or undefined for a light without one.
    * `initial` adds the fixed physical range, which is only set at registration.
+   *
+   * A colour is given as hue/saturation and as xy, and the mode in both of the
+   * attributes that carry one: matter.js derives none of them from the others,
+   * and a controller may read whichever it likes.
    */
   private colourState(light: HiveLight, initial = false): Record<string, number> | undefined {
     if (light.type === 'warmwhitelight') {
@@ -1266,9 +1415,12 @@ export class HiveMatterPlatform {
       warmest,
       Math.max(coolest, kelvinToMireds(light.colourTemperature ?? range.min)),
     );
+    const colour = light.colourMode === 'COLOUR';
+    const mode = colour ? COLOR_MODE.HueSaturation : COLOR_MODE.ColorTemperature;
     const state: Record<string, number> = {
       colorTemperatureMireds: mireds,
-      colorMode: light.colourMode === 'COLOUR' ? COLOR_MODE.HueSaturation : COLOR_MODE.ColorTemperature,
+      colorMode: mode,
+      enhancedColorMode: mode,
       ...(initial
         ? {
           colorTempPhysicalMinMireds: coolest,
@@ -1282,6 +1434,11 @@ export class HiveMatterPlatform {
     if (light.type === 'colourtuneablelight') {
       state.currentHue = toMatterHue(light.hue ?? 0);
       state.currentSaturation = toMatterPercent(light.saturation ?? 0);
+      if (colour) {
+        const { x, y } = xyFromHueSaturation(light.hue ?? 0, light.saturation ?? 0);
+        state.currentX = toMatterXy(x);
+        state.currentY = toMatterXy(y);
+      }
     }
     return state;
   }
@@ -1291,7 +1448,7 @@ export class HiveMatterPlatform {
     const motion = sensor.type === 'motionsensor';
     return {
       UUID: this.sensorUuid(sensor.id),
-      displayName: sensor.name,
+      displayName: matterName(sensor.name),
       deviceType: motion ? matter.deviceTypes.MotionSensor : matter.deviceTypes.ContactSensor,
       manufacturer: 'Hive',
       model: motion ? 'Motion Sensor' : 'Window/Door Sensor',
@@ -1323,8 +1480,10 @@ export class HiveMatterPlatform {
     const coolMax = this.toMatterTemperature(COOL_MAX_TEMP);
 
     return {
-      localTemperature: this.toMatterTemperature(zone.currentTemperature),
-      occupiedHeatingSetpoint: this.toMatterTemperature(clampTarget(zone.targetTemperature)),
+      localTemperature: this.localTemperature(zone),
+      occupiedHeatingSetpoint: this.toMatterTemperature(
+        clampTarget(zone.targetTemperature ?? DEFAULT_TARGET),
+      ),
       absMinHeatSetpointLimit: min,
       absMaxHeatSetpointLimit: max,
       minHeatSetpointLimit: min,
@@ -1424,6 +1583,13 @@ export class HiveMatterPlatform {
     }
   }
 
+  /** Matter's own way to say there is no reading is null. */
+  private localTemperature(zone: HiveHeatingZone): number | null {
+    return zone.currentTemperature === undefined
+      ? null
+      : this.toMatterTemperature(zone.currentTemperature);
+  }
+
   private toMatterTemperature(temp: number): number {
     return Math.round(temp * CELSIUS_TO_MATTER);
   }
@@ -1453,6 +1619,33 @@ export class HiveMatterPlatform {
   }
 }
 
+/**
+ * A device name cut to what Matter takes: a longer one has the whole accessory
+ * rejected. Hot water keeps its suffix, which is what tells it apart from the
+ * heating zone of the same name.
+ */
+export function matterName(name: string): string {
+  const suffix = name.endsWith(' Hot Water') ? ' Hot Water' : '';
+  const fits = (text: string) => Buffer.byteLength(text + suffix) <= MAX_NAME_BYTES;
+  const base = [...name.slice(0, name.length - suffix.length)];
+  while (!fits(base.join(''))) {
+    base.pop();
+  }
+  return base.join('').trimEnd() + suffix;
+}
+
+/** Record an accepted change on a light's state, as Hive will report it. */
+function applyLightChange(light: HiveLight, change: HiveLightChange): void {
+  Object.assign(light, change);
+  if ('brightness' in change) {
+    light.on = true;
+  } else if ('hue' in change) {
+    light.colourMode = 'COLOUR';
+  } else if ('colourTemperature' in change && light.type === 'colourtuneablelight') {
+    light.colourMode = 'WHITE';
+  }
+}
+
 // ---- Matter unit conversions ------------------------------------------------
 
 /** A Hive brightness (0–100) as a Matter level (1–254). */
@@ -1479,6 +1672,25 @@ function toMatterPercent(percent: number): number {
 
 function fromMatterPercent(value: number): number {
   return Math.min(100, Math.round((value * 100) / MATTER_MAX));
+}
+
+/** A CIE x or y (0–1) as Matter's 16-bit value, which stops at 0xFEFF. */
+function toMatterXy(value: number): number {
+  return Math.min(0xfeff, Math.round(value * 65536));
+}
+
+/** The inverse of {@link hueSaturationFromXy}. */
+export function xyFromHueSaturation(hue: number, saturation: number): { x: number; y: number } {
+  // The colour at full brightness: each channel runs from 1 down to 1 - s.
+  const channel = (offset: number) => {
+    const k = (offset + hue / 60) % 6;
+    return 1 - (saturation / 100) * Math.max(0, Math.min(k, 4 - k, 1));
+  };
+  const [r, g, b] = [channel(5), channel(3), channel(1)];
+  const X = 0.4124 * r + 0.3576 * g + 0.1805 * b;
+  const Y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  const Z = 0.0193 * r + 0.1192 * g + 0.9505 * b;
+  return { x: X / (X + Y + Z), y: Y / (X + Y + Z) };
 }
 
 /**

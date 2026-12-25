@@ -13,6 +13,10 @@
  * them together. The two are gathered for a moment and sent as one write, so
  * the bulb does not flash through a colour made of the new hue and the old
  * saturation.
+ *
+ * HomeKit has no white mode: it draws a bulb from Hue and Saturation. Hive keeps
+ * a bulb's last colour while it shows white, so for white the two are worked out
+ * from the colour temperature instead.
  */
 
 import { Characteristic, CharacteristicValue, PlatformAccessory, Service, WithUUID } from 'homebridge';
@@ -80,13 +84,11 @@ export class HiveLightAccessory extends HiveAccessoryBase<HiveLight> {
     if (this.colour) {
       this.service
         .getCharacteristic(Characteristic.Hue)
-        .onGet(() => this.guard(() => this.latest!.hue ?? this.current(Characteristic.Hue)))
+        .onGet(() => this.guard(() => this.shownColour().hue))
         .onSet((v) => this.setColour('hue', v as number));
       this.service
         .getCharacteristic(Characteristic.Saturation)
-        .onGet(() =>
-          this.guard(() => this.latest!.saturation ?? this.current(Characteristic.Saturation)),
-        )
+        .onGet(() => this.guard(() => this.shownColour().saturation))
         .onSet((v) => this.setColour('saturation', v as number));
     }
   }
@@ -105,12 +107,9 @@ export class HiveLightAccessory extends HiveAccessoryBase<HiveLight> {
       }
     }
     if (this.colour) {
-      if (light.hue !== undefined) {
-        this.service.updateCharacteristic(Characteristic.Hue, light.hue);
-      }
-      if (light.saturation !== undefined) {
-        this.service.updateCharacteristic(Characteristic.Saturation, light.saturation);
-      }
+      const { hue, saturation } = this.shownColour();
+      this.service.updateCharacteristic(Characteristic.Hue, hue);
+      this.service.updateCharacteristic(Characteristic.Saturation, saturation);
     }
   }
 
@@ -157,6 +156,19 @@ export class HiveLightAccessory extends HiveAccessoryBase<HiveLight> {
     }
     const props = this.service.getCharacteristic(Characteristic.ColorTemperature).props;
     return Math.min(props.maxValue ?? Infinity, Math.max(props.minValue ?? 0, kelvinToMireds(kelvin)));
+  }
+
+  /** The colour the bulb is showing: its hue and saturation, or its white. */
+  private shownColour(): { hue: number; saturation: number } {
+    const { Characteristic, homebridgeApi } = this.platform;
+    const latest = this.latest!;
+    if (latest.colourMode === 'WHITE') {
+      return homebridgeApi.hap.ColorUtils.colorTemperatureToHueAndSaturation(this.mireds());
+    }
+    return {
+      hue: latest.hue ?? this.current(Characteristic.Hue),
+      saturation: latest.saturation ?? this.current(Characteristic.Saturation),
+    };
   }
 
   /** The value a characteristic already holds, for a reading Hive left out. */
@@ -215,8 +227,9 @@ export class HiveLightAccessory extends HiveAccessoryBase<HiveLight> {
         async () => {
           this.pendingColour = undefined;
           const latest = this.requireState();
-          const hue = pending.hue ?? latest.hue ?? 0;
-          const saturation = pending.saturation ?? latest.saturation ?? 100;
+          const shown = this.shownColour();
+          const hue = pending.hue ?? shown.hue;
+          const saturation = pending.saturation ?? shown.saturation;
           await this.platform.setLight(latest, { hue, saturation });
           Object.assign(latest, { hue, saturation, colourMode: 'COLOUR' });
           this.platform.pollSoon();
