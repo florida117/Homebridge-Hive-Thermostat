@@ -181,6 +181,9 @@ To use it:
 3. Keep **Enable Matter Accessories** (`enableMatter`) turned on in this plugin.
 4. Restart Homebridge so the Matter bridge can register the Hive accessories.
 
+To stop using it, turn `enableMatter` off and restart: the plugin then removes
+its Matter accessories.
+
 Matter support is intentionally limited to the device types that map cleanly to
 Hive:
 

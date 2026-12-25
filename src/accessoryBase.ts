@@ -135,7 +135,7 @@ export abstract class HiveAccessoryBase<State extends { online: boolean; battery
     );
   }
 
-  private communicationFailure() {
+  protected communicationFailure() {
     const { HapStatusError, HAPStatus } = this.platform.homebridgeApi.hap;
     return new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   }

@@ -65,6 +65,9 @@ left incomplete and retried on the next poll, because nothing else wires Hive
 product ids to accessory handlers: without it every later poll would have
 nowhere to deliver state.
 
+Once discovery is done, each poll registers any product that has no accessory
+yet, so a device added in the Hive app does not need a restart.
+
 On Homebridge shutdown, the platform clears its interval and one-shot timers.
 
 ## Authentication
@@ -157,7 +160,7 @@ Supported writes are:
 - Set heating mode.
 - Set hot water mode.
 - Start a timed hot water boost.
-- Cancel a hot water boost and return to the previous mode.
+- Cancel a hot water boost and return to the mode Hive holds for it. The mode is read from Hive first, and nothing is written when no boost is running.
 
 If Hive returns HTTP `401`, `HiveApi` throws `TokenExpiredError`. The platform catches that and attempts a token refresh.
 
@@ -188,6 +191,11 @@ target, so the zone stays on the schedule and Hive treats it as an override
 until the next scheduled change (this is what pyhiveapi sends). In any other
 mode — boosting included — it sends `MANUAL` with the target.
 
+A HomeKit scene writes the mode and the temperature at the same time, so the
+two are gathered for a moment and carried out in order: the temperature acts on
+the mode the zone is moving to. Commands for one product are queued, since Hive
+keeps whichever request lands last.
+
 ## Matter mapping
 
 Matter support is implemented in `src/matterPlatform.ts` and uses Homebridge v2's optional `api.matter` API. Matter accessories are only registered when Homebridge reports Matter as enabled for the current bridge and the plugin config field `enableMatter` is not `false`.
@@ -212,6 +220,12 @@ Hot water is represented as a Matter On/Off Outlet:
 - Matter `on`: start a Hive hot water boost for `hotWaterDurationMinutes`.
 - Matter `off`: cancel the boost and return to the previous Hive mode.
 - Matter `toggle`: matter.js carries a toggle out by calling `on`/`off`, so the toggle handler itself does nothing.
+
+Homebridge reports a failed Matter registration or update only in its own log.
+The plugin therefore reads endpoints back: nothing is written to one until it
+exists, and one that never appears is named in the log. A command is applied to
+the latest known state at once, so the next command builds on it, and the poll
+that follows is always written, to confirm it or put it right.
 
 Matter does not expose Hive schedule editing. Hive schedule mode is represented as Matter `Auto`.
 
@@ -244,7 +258,7 @@ If a Hive product has disappeared, the platform unregisters the stale Homebridge
 
 ## Polling behavior
 
-The default poll interval is 15 seconds. The configured minimum is also 15 seconds, so user config cannot poll Hive more aggressively than that. The Homebridge schema allows up to 300 seconds.
+The default poll interval is 15 seconds. The configured minimum is also 15 seconds, so user config cannot poll Hive more aggressively than that. The maximum is 300 seconds, in the settings form and in the plugin.
 
 After HomeKit sends a command, the plugin schedules a one-off poll about 4 seconds later. Repeated quick commands collapse into a single follow-up poll. This lets HomeKit reflect the confirmed Hive state without waiting for the next regular polling interval.
 
@@ -287,9 +301,9 @@ Available config fields:
 | `username` | Hive account email address. |
 | `password` | Hive account password. |
 | `smsCode` | Temporary first-time SMS MFA code. Can be cleared after successful setup. |
-| `pollInterval` | Poll interval in seconds. Minimum 15. |
+| `pollInterval` | Poll interval in seconds, 15 to 300. |
 | `hotWaterDurationMinutes` | Duration of a manual hot water boost. |
-| `enableMatter` | Whether to register Matter accessories when Homebridge Matter is enabled. Defaults to `true`. |
+| `enableMatter` | Whether to register Matter accessories when Homebridge Matter is enabled. Defaults to `true`; turning it off removes the Matter accessories. |
 | `enablePlugs` / `enableLights` / `enableSensors` | Whether to expose that kind of device. Default `true`; turning one off removes its accessories. |
 
 ## Build and development

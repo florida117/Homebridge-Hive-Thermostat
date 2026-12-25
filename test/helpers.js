@@ -118,8 +118,11 @@ const THERMOSTAT_HANDLERS = {
  * plugin registers its UUID, as Homebridge 2.3 and later do. Registering any
  * other UUID that is still present is refused, as Homebridge refuses it
  * ("already registered").
+ *
+ * `delay` is how long after a registration returns its endpoint exists;
+ * Homebridge builds endpoints in the background.
  */
-function createMatter({ regime = '2.4', rejects = () => false, throws = () => false } = {}) {
+function createMatter({ regime = '2.4', rejects = () => false, throws = () => false, delay = 0 } = {}) {
   const endpoints = new Map();
   const calls = { registered: [], unregistered: [], conflicts: [] };
 
@@ -158,10 +161,22 @@ function createMatter({ regime = '2.4', rejects = () => false, throws = () => fa
         PresetScenario: { Occupied: 1 },
       },
     },
-    deviceTypes: { Thermostat: base, OnOffOutlet: { name: 'OnOffOutlet' } },
+    deviceTypes: {
+      Thermostat: base,
+      OnOffOutlet: { name: 'OnOffOutlet' },
+      DimmableLight: { name: 'DimmableLight' },
+      ColorTemperatureLight: { name: 'ColorTemperatureLight' },
+      ExtendedColorLight: { name: 'ExtendedColorLight' },
+      MotionSensor: { name: 'MotionSensor' },
+      ContactSensor: { name: 'ContactSensor' },
+    },
     clusterNames: {
       Thermostat: 'thermostat',
       OnOff: 'onOff',
+      LevelControl: 'levelControl',
+      ColorControl: 'colorControl',
+      OccupancySensing: 'occupancySensing',
+      BooleanState: 'booleanState',
       BridgedDeviceBasicInformation: 'bridgedDeviceBasicInformation',
     },
     uuid: { generate: (name) => name },
@@ -179,7 +194,7 @@ function createMatter({ regime = '2.4', rejects = () => false, throws = () => fa
         if (rejects(accessory)) {
           continue;
         }
-        endpoints.set(accessory.UUID, {
+        const create = () => endpoints.set(accessory.UUID, {
           accessory,
           handlers: accessory.handlers,
           state: {
@@ -187,6 +202,11 @@ function createMatter({ regime = '2.4', rejects = () => false, throws = () => fa
             bridgedDeviceBasicInformation: { reachable: true },
           },
         });
+        if (delay) {
+          setTimeout(create, delay);
+        } else {
+          create();
+        }
       }
     },
     async unregisterPlatformAccessories(_plugin, _platform, accessories) {
@@ -230,6 +250,16 @@ function createMatter({ regime = '2.4', rejects = () => false, throws = () => fa
     state: (uuid, cluster = 'thermostat') => endpoints.get(uuid)?.state[cluster],
     /** A controller writing thermostat attributes, as one transaction. */
     controllerWrite: (uuid, attributes) => apply(uuid, 'thermostat', attributes),
+    /**
+     * A controller sending a command. The endpoint takes on `result` only once
+     * the plugin's handler succeeds, as Homebridge does for everything but a
+     * thermostat.
+     */
+    async command(uuid, cluster, name, args, result) {
+      const endpoint = endpoints.get(uuid);
+      await endpoint.handlers[cluster][name](args);
+      Object.assign(endpoint.state[cluster], result);
+    },
   };
 }
 
@@ -253,8 +283,14 @@ function recordCommands() {
       setHotWaterBoost: async (id, minutes) => {
         sent.push(['setHotWaterBoost', id, minutes]);
       },
-      cancelHotWaterBoost: async (id, returnTo) => {
-        sent.push(['cancelHotWaterBoost', id, returnTo]);
+      cancelHotWaterBoost: async (hw) => {
+        sent.push(['cancelHotWaterBoost', hw.id, hw.mode]);
+      },
+      setPlug: async (id, on) => {
+        sent.push(['setPlug', id, on]);
+      },
+      setLight: async (light, change) => {
+        sent.push(['setLight', light.id, change]);
       },
       pollSoon: () => {},
     },
@@ -287,6 +323,18 @@ function radiatorValve(overrides = {}) {
   });
 }
 
+function plug(overrides = {}) {
+  return { id: 'plug-1', type: 'activeplug', name: 'Lamp', online: true, on: false, ...overrides };
+}
+
+function light(overrides = {}) {
+  return {
+    id: 'light-1', type: 'colourtuneablelight', name: 'Lounge', online: true, on: true, brightness: 80,
+    colourTemperature: 2700, colourTemperatureRange: { min: 2700, max: 6535 },
+    colourMode: 'WHITE', hue: 45, saturation: 65, ...overrides,
+  };
+}
+
 function hotWater(overrides = {}) {
   return {
     id: 'hw-1',
@@ -312,4 +360,6 @@ module.exports = {
   zone,
   radiatorValve,
   hotWater,
+  plug,
+  light,
 };

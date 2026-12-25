@@ -739,17 +739,7 @@ test('a cached radiator valve is reused as one, keeping its Battery service and 
 
 // ---- Plugs, lights and sensors ----------------------------------------------
 
-function plug(overrides = {}) {
-  return { id: 'plug-1', type: 'activeplug', name: 'Lamp', online: true, on: false, ...overrides };
-}
-
-function light(overrides = {}) {
-  return {
-    id: 'light-1', type: 'colourtuneablelight', name: 'Lounge', online: true, on: true, brightness: 80,
-    colourTemperature: 2700, colourTemperatureRange: { min: 2700, max: 6535 },
-    colourMode: 'WHITE', hue: 45, saturation: 65, ...overrides,
-  };
-}
+const { plug, light } = h;
 
 function sensor(overrides = {}) {
   return { id: 'sensor-1', type: 'contactsensor', name: 'Back Door', online: true, triggered: false, battery: 80, ...overrides };
@@ -964,4 +954,215 @@ test('narrowing a light\'s colour temperature range raises no HAP warnings', asy
   );
   assert.deepEqual([colourTemperature.props.minValue, colourTemperature.props.maxValue], [153, 370]);
   assert.equal(colourTemperature.value, 153);
+});
+
+// ---- Discovery and polling --------------------------------------------------
+
+test('devices that first appear after startup are registered, over Matter too', async (t) => {
+  let state = { zones: [], hotWater: [] };
+  stubHive({ getState: async () => structuredClone(state) });
+  const fake = h.createMatter();
+  const { platform, homebridge, log } = launch(t, {
+    stored: { refreshToken: 'stored' },
+    config: { enableMatter: true },
+    matter: fake.matter,
+  });
+  await h.until(() => log.messages('warn').some((m) => m.includes('no supported devices')));
+  await h.settle();
+  assert.equal(homebridge.registered.length, 0);
+
+  state = { zones: [h.zone()], hotWater: [h.hotWater()] };
+  await platform.pollOnce();
+  assert.equal(homebridge.registered.length, 2);
+  assert.deepEqual([...fake.endpoints.keys()].sort(), ['hive-matter-heating-zone-1', 'hive-matter-hotwater-hw-1']);
+
+  state.zones.push(h.radiatorValve());
+  await platform.pollOnce();
+  await platform.pollOnce();
+  await h.settle();
+  assert.equal(homebridge.registered.length, 3, 'the new device is registered once');
+  assert.equal(
+    await characteristic(valveAccessory(homebridge), hap.Characteristic.CurrentTemperature).handleGetRequest(),
+    19,
+  );
+  assert.deepEqual(
+    fake.calls.registered.filter((uuid) => uuid === 'hive-matter-heating-trv-room-1').length,
+    1,
+  );
+  assert.deepEqual(fake.calls.conflicts, []);
+});
+
+test('a product missing from a poll is unreachable over Matter, and comes back', async (t) => {
+  const hive = stubHive();
+  const fake = h.createMatter();
+  const { platform, homebridge } = launch(t, {
+    stored: { refreshToken: 'stored' },
+    config: { enableMatter: true },
+    matter: fake.matter,
+  });
+  await h.until(discovered(homebridge));
+  await h.until(() => fake.endpoints.size === 2);
+  await h.settle();
+  const reachable = (uuid) => fake.state(uuid, 'bridgedDeviceBasicInformation').reachable;
+
+  hive.getState.mock.mockImplementation(async () => ({ zones: [], hotWater: [h.hotWater()] }));
+  await platform.pollOnce();
+  await h.settle();
+  assert.equal(reachable('hive-matter-heating-zone-1'), false);
+  assert.equal(reachable('hive-matter-hotwater-hw-1'), true);
+
+  hive.getState.mock.mockImplementation(async () => ({ zones: [h.zone()], hotWater: [h.hotWater()] }));
+  await platform.pollOnce();
+  await h.settle();
+  assert.equal(reachable('hive-matter-heating-zone-1'), true);
+});
+
+test('a device HomeKit refuses does not stop the others', async (t) => {
+  stubHive({
+    getState: async () => ({ zones: [h.zone({ id: 'bad', name: '' }), h.zone()], hotWater: [] }),
+  });
+  const { platform, homebridge, log } = launch(t, { stored: { refreshToken: 'stored' } });
+  await h.until(() => homebridge.registered.length === 1);
+  await platform.pollOnce();
+
+  assert.ok(heatingAccessory(homebridge));
+  assert.equal(log.messages('error').filter((m) => m.includes('to HomeKit')).length, 1, 'reported once');
+  assert.ok(!log.messages('error').some((m) => m.includes('could not sign in')));
+});
+
+test('the poll interval stays within the settings form\'s range', (t) => {
+  const interval = (pollInterval) => launch(t, { config: { pollInterval, password: '' } }).platform.pollIntervalMs;
+  stubHive();
+
+  assert.equal(interval(3_600_000), 300_000);
+  assert.equal(interval(60), 60_000);
+  assert.equal(interval(1), 15_000);
+});
+
+test('turning Matter off removes the Matter accessories registered before', async (t) => {
+  const { MATTER_CLEANUP_RETRY_MS } = settings;
+  settings.MATTER_CLEANUP_RETRY_MS = 5;
+  t.after(() => {
+    settings.MATTER_CLEANUP_RETRY_MS = MATTER_CLEANUP_RETRY_MS;
+  });
+  const fake = h.createMatter();
+  // Homebridge refuses until its Matter server has started.
+  const unregister = fake.matter.unregisterPlatformAccessories;
+  let refusals = 1;
+  fake.matter.unregisterPlatformAccessories = async (...args) => {
+    if (refusals-- > 0) {
+      throw new Error('still starting');
+    }
+    return unregister(...args);
+  };
+  const homebridge = h.createHomebridge({ storagePath: h.tempStorage(), matter: fake.matter });
+  const platform = new HiveThermostatPlatform(
+    h.createLog(),
+    { platform: 'HiveThermostat', enableMatter: false },
+    homebridge,
+  );
+  const cached = { UUID: 'hive-matter-heating-zone-1', displayName: 'Downstairs', context: {}, clusters: {} };
+  fake.restore(cached);
+  platform.configureMatterAccessory(cached);
+  homebridge.emit('didFinishLaunching');
+  t.after(() => homebridge.emit('shutdown'));
+
+  await h.until(() => fake.endpoints.size === 0);
+  assert.deepEqual(fake.calls.unregistered, ['hive-matter-heating-zone-1']);
+});
+
+// ---- Commands ---------------------------------------------------------------
+
+/** Launch with one heating zone and hot water; records Hive writes. */
+async function launchHeating(t, state = {}) {
+  const hive = stubHive({
+    getState: async () => ({ zones: [h.zone()], hotWater: [h.hotWater()], ...state }),
+  });
+  const writes = [];
+  globalThis.fetch = async (url, init) => {
+    writes.push(JSON.parse(init.body));
+    return new Response('{}', { status: 200 });
+  };
+  const launched = launch(t, { stored: { refreshToken: 'stored' } });
+  await h.until(discovered(launched.homebridge));
+  return { ...launched, hive, writes };
+}
+
+test('a scene\'s mode and temperature are carried out together, in either order', async (t) => {
+  const { TargetHeatingCoolingState: Mode, TargetTemperature } = hap.Characteristic;
+  const cases = [
+    ['MANUAL', Mode.AUTO, [{ mode: 'SCHEDULE' }, { target: 21 }], Mode.AUTO],
+    ['MANUAL', Mode.OFF, [{ mode: 'OFF' }], Mode.OFF],
+    ['SCHEDULE', Mode.HEAT, [{ mode: 'MANUAL', target: 21 }], Mode.HEAT],
+  ];
+  for (const temperatureFirst of [false, true]) {
+    for (const [from, to, expected, shown] of cases) {
+      const { homebridge, writes } = await launchHeating(t, { zones: [h.zone({ mode: from })] });
+      const accessory = heatingAccessory(homebridge);
+      const scene = [
+        () => characteristic(accessory, Mode).handleSetRequest(to),
+        () => characteristic(accessory, TargetTemperature).handleSetRequest(21),
+      ];
+      await Promise.all((temperatureFirst ? scene.reverse() : scene).map((write) => write()));
+
+      assert.deepEqual(writes, expected);
+      assert.equal(await characteristic(accessory, Mode).handleGetRequest(), shown);
+      mock.restoreAll();
+    }
+  }
+});
+
+test('hot water off sends nothing without a boost, and otherwise returns to Hive\'s current mode', async (t) => {
+  const { homebridge, hive, writes } = await launchHeating(t);
+  const water = byUuid(homebridge, 'hive-hotwater-hw-1').getService(hap.Service.Switch)
+    .getCharacteristic(hap.Characteristic.On);
+  // Turned off in the Hive app since the last poll.
+  hive.getState.mock.mockImplementation(async () => ({ zones: [h.zone()], hotWater: [h.hotWater({ mode: 'OFF' })] }));
+  await water.handleSetRequest(false);
+  assert.deepEqual(writes, []);
+
+  hive.getState.mock.mockImplementation(async () => (
+    { zones: [h.zone()], hotWater: [h.hotWater({ mode: 'MANUAL', boosting: true })] }));
+  await water.handleSetRequest(false);
+  assert.deepEqual(writes, [{ mode: 'MANUAL' }]);
+});
+
+// ---- Readings ---------------------------------------------------------------
+
+test('a missing temperature is No Response, and later the last real reading', async (t) => {
+  let reading = {};
+  stubHive({
+    getState: async () => ({
+      zones: [h.zone({ currentTemperature: undefined, targetTemperature: undefined, ...reading })],
+      hotWater: [h.hotWater()],
+    }),
+  });
+  const { platform, homebridge } = launch(t, { stored: { refreshToken: 'stored' } });
+  await h.until(discovered(homebridge));
+  const temperature = characteristic(heatingAccessory(homebridge), hap.Characteristic.CurrentTemperature);
+  await assert.rejects(temperature.handleGetRequest(), (status) => status === COMMUNICATION_FAILURE);
+
+  reading = { currentTemperature: 18.5, targetTemperature: 21 };
+  await platform.pollOnce();
+  reading = {};
+  await platform.pollOnce();
+
+  assert.equal(await temperature.handleGetRequest(), 18.5);
+  assert.equal(
+    await characteristic(heatingAccessory(homebridge), hap.Characteristic.TargetTemperature).handleGetRequest(),
+    21,
+  );
+});
+
+test('a colour bulb showing white is drawn white, not in its last colour', async (t) => {
+  const { homebridge } = await launchDevices(t, {
+    lights: [light({ colourMode: 'WHITE', colourTemperature: 2703, hue: 240, saturation: 100 })],
+  });
+  const bulb = byUuid(homebridge, 'hive-light-light-1').getService(hap.Service.Lightbulb);
+  const white = hap.ColorUtils.colorTemperatureToHueAndSaturation(370);
+  const { Hue, Saturation } = hap.Characteristic;
+
+  assert.deepEqual([bulb.getCharacteristic(Hue).value, bulb.getCharacteristic(Saturation).value], [white.hue, white.saturation]);
+  assert.equal(await bulb.getCharacteristic(Hue).handleGetRequest(), white.hue);
+  assert.equal(await bulb.getCharacteristic(Saturation).handleGetRequest(), white.saturation);
 });

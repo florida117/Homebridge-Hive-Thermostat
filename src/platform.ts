@@ -39,6 +39,8 @@ import {
   PLUGIN_NAME,
   CODE_WATCH_INTERVAL_MS,
   DEFAULT_POLL_INTERVAL_MS,
+  MATTER_CLEANUP_RETRY_MS,
+  MAX_POLL_INTERVAL_MS,
   MFA_CHALLENGE_MAX_AGE_MS,
   MIN_POLL_INTERVAL_MS,
   STALE_AFTER_FAILED_POLLS,
@@ -60,6 +62,7 @@ import {
   HiveApi,
   HiveHeatingType,
   HiveHeatingZone,
+  HiveHotWater,
   HiveLight,
   HiveLightChange,
   HiveLightType,
@@ -176,6 +179,21 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
   private readonly pollIntervalMs: number;
   private readonly hotWaterBoostMinutes: number;
   private readonly matterPlatform?: HiveMatterPlatform;
+  /** Matter accessories left in Homebridge's cache while Matter is turned off. */
+  private readonly unwantedMatter: MatterAccessory[] = [];
+  private matterCleanupTimer?: NodeJS.Timeout;
+  /**
+   * The last temperatures Hive sent per zone, for a poll that leaves one out;
+   * see keepReadings().
+   */
+  private readonly lastReadings = new Map<
+    string,
+    Pick<HiveHeatingZone, 'currentTemperature' | 'targetTemperature'>
+  >();
+  /** Products HomeKit refused, so each is reported once and not every poll. */
+  private readonly refusedProducts = new Set<string>();
+  /** The last command per Hive product, so commands reach Hive in order. */
+  private readonly commandQueue = new Map<string, Promise<void>>();
 
   /** Handlers keyed by hive product id, so polling can push updates. */
   private readonly handlers = new Map<string, Handler>();
@@ -193,7 +211,7 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
     // Math.max and make setInterval fire continuously, hammering the Hive API.
     const configuredSeconds = Number(this.cfg.pollInterval);
     this.pollIntervalMs = Number.isFinite(configuredSeconds)
-      ? Math.max(MIN_POLL_INTERVAL_MS, configuredSeconds * 1000)
+      ? Math.min(MAX_POLL_INTERVAL_MS, Math.max(MIN_POLL_INTERVAL_MS, configuredSeconds * 1000))
       : DEFAULT_POLL_INTERVAL_MS;
 
     const boostMinutes = Number(this.cfg.hotWaterDurationMinutes);
@@ -207,8 +225,7 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
           setHeatingMode: (zone, mode) => this.setHeatingMode(zone, mode),
           setHeatingTarget: (zone, temp) => this.setHeatingTarget(zone, temp),
           setHotWaterBoost: (id, minutes) => this.setHotWaterBoost(id, minutes),
-          cancelHotWaterBoost: (id, returnTo) =>
-            this.cancelHotWaterBoost(id, returnTo),
+          cancelHotWaterBoost: (hw) => this.cancelHotWaterBoost(hw),
           setPlug: (id, on) => this.setPlug(id, on),
           setLight: (light, change) => this.setLight(light, change),
           pollSoon: (delayMs) => this.pollSoon(delayMs),
@@ -246,6 +263,7 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
       // Even with no way to sign in, cached accessories must not pass off the
       // values from the last shutdown as live.
       this.attachCachedHandlers();
+      void this.removeUnwantedMatter();
       if (configured) {
         this.startup();
       }
@@ -257,6 +275,7 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
       clearTimeout(this.pollSoonTimer);
       clearTimeout(this.startupRetryTimer);
       clearTimeout(this.codeWatchTimer);
+      clearTimeout(this.matterCleanupTimer);
     });
   }
 
@@ -266,9 +285,42 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
   }
 
   configureMatterAccessory(accessory: MatterAccessory): void {
-    this.matterPlatform?.configureAccessory(accessory as Parameters<
+    if (!this.matterPlatform) {
+      this.unwantedMatter.push(accessory);
+      return;
+    }
+    this.matterPlatform.configureAccessory(accessory as Parameters<
       HiveMatterPlatform['configureAccessory']
     >[0]);
+  }
+
+  /**
+   * With `enableMatter` off, remove the Matter accessories an earlier run
+   * registered. Homebridge restores them from its cache by itself, so left
+   * alone they would stay in the user's controller, frozen and with nothing to
+   * answer their commands. Homebridge refuses while its Matter server is still
+   * starting, so a failure is tried again.
+   */
+  private async removeUnwantedMatter(): Promise<void> {
+    const { matter } = this.homebridgeApi;
+    if (this.unwantedMatter.length === 0 || !this.homebridgeApi.isMatterEnabled?.() || !matter) {
+      return;
+    }
+    try {
+      await matter.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, this.unwantedMatter);
+      this.log.info(
+        `Hive: Matter is turned off; removed ${this.unwantedMatter.length} Matter accessories.`,
+      );
+      this.unwantedMatter.length = 0;
+    } catch (err) {
+      this.log.debug(`Hive: could not remove Matter accessories yet: ${(err as Error).message}`);
+      if (!this.shuttingDown) {
+        this.matterCleanupTimer = setTimeout(
+          () => void this.removeUnwantedMatter(),
+          MATTER_CLEANUP_RETRY_MS,
+        );
+      }
+    }
   }
 
   // ---- Startup -------------------------------------------------------------
@@ -707,52 +759,7 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
     }
     const state = this.enabledOnly(reported);
 
-    for (const zone of state.zones) {
-      this.registerHeating(zone);
-      const valve = zone.type === 'trvcontrol';
-      this.log.info(
-        `Discovered ${valve ? 'radiator valve' : 'heating zone'} "${zone.name}" ` +
-          `(current ${zone.currentTemperature}°C, target ${zone.targetTemperature}°C, ` +
-          `mode ${zone.mode}${zone.boosting ? ', boosting' : ''}` +
-          `${zone.battery !== undefined ? `, battery ${zone.battery}%` : ''}` +
-          `${zone.online ? '' : ', OFFLINE'}).`,
-      );
-    }
-    for (const hw of state.hotWater) {
-      this.registerHotWater(hw.id, hw.name);
-      this.log.info(
-        `Discovered hot water "${hw.name}" ` +
-          `(${hw.on ? 'on' : 'off'}, mode ${hw.mode}` +
-          `${hw.boosting ? ', boosting' : ''}${hw.online ? '' : ', OFFLINE'}).`,
-      );
-    }
-
-    for (const plug of state.plugs ?? []) {
-      this.registerPlug(plug);
-      this.log.info(
-        `Discovered plug "${plug.name}" (${plug.on ? 'on' : 'off'}` +
-          `${plug.online ? '' : ', OFFLINE'}).`,
-      );
-    }
-    for (const light of state.lights ?? []) {
-      this.registerLight(light);
-      this.log.info(
-        `Discovered light "${light.name}" (${light.type}, ` +
-          `${light.on ? `on at ${light.brightness}%` : 'off'}${light.online ? '' : ', OFFLINE'}).`,
-      );
-    }
-    for (const sensor of state.sensors ?? []) {
-      this.registerSensor(sensor);
-      const motion = sensor.type === 'motionsensor';
-      this.log.info(
-        `Discovered ${motion ? 'motion sensor' : 'window/door sensor'} "${sensor.name}" (` +
-          (motion
-            ? sensor.triggered ? 'motion' : 'no motion'
-            : sensor.triggered ? 'open' : 'closed') +
-          `${sensor.battery !== undefined ? `, battery ${sensor.battery}%` : ''}` +
-          `${sensor.online ? '' : ', OFFLINE'}).`,
-      );
-    }
+    this.registerProducts(state);
 
     // An answer with nothing in it at all is far more likely to be Hive having
     // a bad moment than an account emptied of every device — and pruning on it
@@ -797,9 +804,103 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
     this.discovered = true;
   }
 
+  /** Register and announce every product in `state`. */
+  private registerProducts(state: HiveState): void {
+    for (const zone of state.zones) {
+      const valve = zone.type === 'trvcontrol';
+      const degrees = (temp?: number) => (temp === undefined ? 'unknown' : `${temp}°C`);
+      this.registerProduct(
+        zone,
+        () => this.registerHeating(zone),
+        `${valve ? 'radiator valve' : 'heating zone'} "${zone.name}" ` +
+          `(current ${degrees(zone.currentTemperature)}, target ${degrees(zone.targetTemperature)}, ` +
+          `mode ${zone.mode}${zone.boosting ? ', boosting' : ''}` +
+          `${zone.battery !== undefined ? `, battery ${zone.battery}%` : ''}` +
+          `${zone.online ? '' : ', OFFLINE'})`,
+      );
+    }
+    for (const hw of state.hotWater) {
+      this.registerProduct(
+        hw,
+        () => this.registerHotWater(hw.id, hw.name),
+        `hot water "${hw.name}" ` +
+          `(${hw.on ? 'on' : 'off'}, mode ${hw.mode}` +
+          `${hw.boosting ? ', boosting' : ''}${hw.online ? '' : ', OFFLINE'})`,
+      );
+    }
+    for (const plug of state.plugs ?? []) {
+      this.registerProduct(
+        plug,
+        () => this.registerPlug(plug),
+        `plug "${plug.name}" (${plug.on ? 'on' : 'off'}${plug.online ? '' : ', OFFLINE'})`,
+      );
+    }
+    for (const light of state.lights ?? []) {
+      this.registerProduct(
+        light,
+        () => this.registerLight(light),
+        `light "${light.name}" (${light.type}, ` +
+          `${light.on ? `on at ${light.brightness}%` : 'off'}${light.online ? '' : ', OFFLINE'})`,
+      );
+    }
+    for (const sensor of state.sensors ?? []) {
+      const motion = sensor.type === 'motionsensor';
+      this.registerProduct(
+        sensor,
+        () => this.registerSensor(sensor),
+        `${motion ? 'motion sensor' : 'window/door sensor'} "${sensor.name}" (` +
+          (motion
+            ? sensor.triggered ? 'motion' : 'no motion'
+            : sensor.triggered ? 'open' : 'closed') +
+          `${sensor.battery !== undefined ? `, battery ${sensor.battery}%` : ''}` +
+          `${sensor.online ? '' : ', OFFLINE'})`,
+      );
+    }
+  }
+
   /**
-   * Register the Matter accessories, or retry whatever did not register last
-   * time; a no-op once everything has.
+   * Register one product. One that HomeKit will not take is reported and left
+   * out: it must not keep every other device, and polling, from starting.
+   */
+  private registerProduct(
+    product: { id: string; name: string },
+    register: () => void,
+    description: string,
+  ): void {
+    try {
+      register();
+    } catch (err) {
+      if (!this.refusedProducts.has(product.id)) {
+        this.refusedProducts.add(product.id);
+        this.log.error(
+          `Hive: could not add "${product.name}" to HomeKit: ${(err as Error).message}`,
+        );
+      }
+      return;
+    }
+    this.refusedProducts.delete(product.id);
+    this.log.info(`Discovered ${description}.`);
+  }
+
+  /**
+   * Register the products in `state` that have no accessory yet: one added in
+   * the Hive app since startup, or every device, when Hive's first answer was
+   * empty.
+   */
+  private registerNewProducts(state: HiveState): void {
+    const isNew = ({ id }: { id: string }) => !this.handlers.has(id);
+    this.registerProducts({
+      zones: state.zones.filter(isNew),
+      hotWater: state.hotWater.filter(isNew),
+      plugs: state.plugs?.filter(isNew),
+      lights: state.lights?.filter(isNew),
+      sensors: state.sensors?.filter(isNew),
+    });
+  }
+
+  /**
+   * Register the Matter accessories in `state` that are not registered yet; a
+   * no-op once they all are.
    *
    * Never throws: bootstrap() only reaches startPolling() once discovery
    * resolves, so a Matter-only problem (a matter.js conformance rejection, a
@@ -809,7 +910,7 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
    * its Matter server is still starting — so every poll tries again.
    */
   private async registerMatter(state: HiveState): Promise<void> {
-    if (!this.matterPlatform?.needsRegistration) {
+    if (!this.matterPlatform?.needsRegistration(state)) {
       return;
     }
     try {
@@ -967,6 +1068,7 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
       }
       const reported = await this.fetchState();
       const state = this.enabledOnly(reported);
+      this.registerNewProducts(state);
       this.applyState(state);
       if (this.failedPolls >= STALE_AFTER_FAILED_POLLS) {
         this.log.info('Hive: responding again; accessories are back to live state.');
@@ -1013,13 +1115,31 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
    */
   private async fetchState(): Promise<HiveState> {
     try {
-      return await this.api!.getState();
+      return this.keepReadings(await this.api!.getState());
     } catch (err) {
       if (!(err instanceof TokenExpiredError) || !(await this.refreshTokens())) {
         throw err;
       }
-      return this.api!.getState();
+      return this.keepReadings(await this.api!.getState());
     }
+  }
+
+  /**
+   * Fill in a temperature this answer left out with the last one Hive sent. A
+   * zone Hive has never sent one for goes without, and is shown as having no
+   * reading rather than an invented one.
+   */
+  private keepReadings(state: HiveState): HiveState {
+    for (const zone of state.zones) {
+      const last = this.lastReadings.get(zone.id);
+      zone.currentTemperature ??= last?.currentTemperature;
+      zone.targetTemperature ??= last?.targetTemperature;
+      this.lastReadings.set(zone.id, {
+        currentTemperature: zone.currentTemperature,
+        targetTemperature: zone.targetTemperature,
+      });
+    }
+    return state;
   }
 
   /**
@@ -1037,11 +1157,31 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
   }
 
   /**
+   * Queue a control command for a product behind the ones already on their way
+   * to it. A scene, or a quick second tap, issues several at once, and Hive
+   * keeps whichever request lands last.
+   */
+  private command(id: string, run: (api: HiveApi) => Promise<void>): Promise<void> {
+    const previous = this.commandQueue.get(id) ?? Promise.resolve();
+    const result = previous.then(() => this.runCommand(run));
+    const settled = result.catch(() => {
+      /* reported to whoever issued it; the next command goes ahead */
+    });
+    this.commandQueue.set(id, settled);
+    void settled.then(() => {
+      if (this.commandQueue.get(id) === settled) {
+        this.commandQueue.delete(id);
+      }
+    });
+    return result;
+  }
+
+  /**
    * Run a control command, refreshing the session and retrying once if the
    * token has expired — the same recovery reads get, so a command that lands
    * just after the id token ages out is not lost.
    */
-  private async command(run: (api: HiveApi) => Promise<void>): Promise<void> {
+  private async runCommand(run: (api: HiveApi) => Promise<void>): Promise<void> {
     const api = this.api;
     if (!api) {
       // Unreachable in practice: HomeKit handlers refuse writes until a poll
@@ -1066,28 +1206,46 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
 
   /** `zone` is the zone's latest state, which says which node to write. */
   setHeatingMode(zone: HiveHeatingZone, mode: HiveMode): Promise<void> {
-    return this.command((api) => api.setHeatingMode(zone, mode));
+    return this.command(zone.id, (api) => api.setHeatingMode(zone, mode));
   }
 
   /** `zone` is the zone's latest state; see HiveApi.setHeatingTarget(). */
   setHeatingTarget(zone: HiveHeatingZone, temp: number): Promise<void> {
-    return this.command((api) => api.setHeatingTarget(zone, temp));
+    // The state as it is now: it decides what the change means, and may move
+    // on while the command waits its turn.
+    const asked = { ...zone };
+    return this.command(zone.id, (api) => api.setHeatingTarget(asked, temp));
   }
 
   setHotWaterBoost(id: string, minutes: number): Promise<void> {
-    return this.command((api) => api.setHotWaterBoost(id, minutes));
+    return this.command(id, (api) => api.setHotWaterBoost(id, minutes));
   }
 
-  cancelHotWaterBoost(id: string, returnTo?: HiveMode): Promise<void> {
-    return this.command((api) => api.cancelHotWaterBoost(id, returnTo));
+  /**
+   * Cancel a hot water boost, if there is one. `hw` is the latest state known.
+   *
+   * Hive has no "cancel": it takes the mode to go back to. That mode is read
+   * from Hive now rather than taken from the last poll, since writing an older
+   * one would undo a change made in the Hive app meanwhile. For the same
+   * reason nothing is written when no boost is running. A boost only `hw`
+   * knows of still counts: Hive can take a moment to report one just started.
+   */
+  cancelHotWaterBoost(hw: HiveHotWater): Promise<void> {
+    const boosting = hw.boosting;
+    return this.command(hw.id, async (api) => {
+      const now = (await api.getState()).hotWater.find(({ id }) => id === hw.id);
+      if (now?.boosting || boosting) {
+        await api.cancelHotWaterBoost(hw.id, now?.mode ?? hw.mode);
+      }
+    });
   }
 
   setPlug(id: string, on: boolean): Promise<void> {
-    return this.command((api) => api.setPlug(id, on));
+    return this.command(id, (api) => api.setPlug(id, on));
   }
 
   setLight(light: Pick<HiveLight, 'id' | 'type'>, change: HiveLightChange): Promise<void> {
-    return this.command((api) => api.setLight(light, change));
+    return this.command(light.id, (api) => api.setLight(light, change));
   }
 
   /**
@@ -1122,6 +1280,9 @@ export class HiveThermostatPlatform implements DynamicPlatformPlugin {
         handler.markUnreachable();
       }
     }
+    this.matterPlatform?.markUnreachable(reported).catch((err) =>
+      this.log.debug(`Hive Matter reachability update failed: ${(err as Error).message}`),
+    );
     for (const zone of state.zones) {
       const h = this.handlers.get(zone.id);
       if (h instanceof HiveHeatingAccessory) {
