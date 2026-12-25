@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## [Unreleased]
+## [1.4.0] - 2026-12-25
 
 ### Changed
 - **Devices added in the Hive app now appear without a restart**, on the next
